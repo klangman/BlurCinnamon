@@ -3491,7 +3491,9 @@ class BlurPanels extends BlurBase {
          this._maximizeSignalManager.connect(global.window_manager, "switch-workspace", this._on_workspace_switch, this);
          this._maximizeSignalManager.connect(global.window_manager, "destroy", this._on_window_removed, this);
          this._maximizeSignalManager.connect(global.window_manager, "map", this._on_window_mapped, this);
-         //this._maximizeSignalManager.connect(global.screen, "window-monitor-changed", this.windowMonitorChanged, this);
+         // A maximized window can move to another monitor after it was mapped (e.g. Firefox restoring its session
+         // geometry) or later on (keyboard shortcut), so both monitors' panels need to be checked again (see #63)
+         this._maximizeSignalManager.connect(global.display, "window-entered-monitor", this._on_window_entered_monitor, this);
          this._maximizeSignalManager.connect(global.screen, "window-workspace-changed", this._on_window_workspace_changed, this);
          // If there are panels to make transparent, then do it now.
          if (this._blurredPanels.length) {
@@ -3521,6 +3523,17 @@ class BlurPanels extends BlurBase {
          if (this._windowIsMaximized(metaWindow)) {
             this._setupPanelTransparencyOnMonitor(metaWindow.get_monitor());
          }
+      }
+   }
+
+   // A window has moved onto another monitor. Its new monitor is already set (get_monitor()), so redoing all monitors
+   // updates both the monitor it left and the one it entered.
+   _on_window_entered_monitor(display, monitorIndex, metaWindow) {
+      if (this._blurredPanels.length === 0)
+         return;
+      let workspace = global.workspace_manager.get_active_workspace();
+      if (metaWindow && this._windowIsMaximized(metaWindow) && metaWindow.located_on_workspace(workspace)) {
+         this._setupPanelTransparencyOnAllMonitors();
       }
    }
 
