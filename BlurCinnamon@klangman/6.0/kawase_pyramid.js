@@ -759,6 +759,7 @@ const Explicit = GObject.registerClass({GTypeName: 'KawaseExplicit' + tag}, clas
             capture.w = sizes[0].w;
             capture.h = sizes[0].h;
             capture.fb.set_viewport(0, 0, capture.w, capture.h);
+            capture.fb.identity_matrix();
             capture.fb.orthographic(0, 0, this._logicalW, this._logicalH, -1, 1);
             // Blur inputs are flat 2D clones/wallpapers: clear color only so Cogl
             // does not allocate an unused depth/stencil renderbuffer on capture FBOs.
@@ -1040,6 +1041,9 @@ var PyramidEffect = GObject.registerClass({GTypeName: 'BlurCinnamonPyramidEffect
         _onMappedChanged() {
             const actor = this._target;
             if (!actor) return;
+            // Force a fresh backdrop capture across map/unmap transitions so a
+            // short hide (< HIDDEN_RELEASE_MS) can never display a stale buffer.
+            this._intermediatesValid = false;
             if (actor.is_mapped()) {
                 this._cancelHideRelease();
                 if (!this.buffers && this._radius > 0 && !this._fallback && actor.width > 0 && actor.height > 0)
