@@ -45,7 +45,7 @@
          "type" : "section",
          "title" : "Additional effect specific settings",
          "keys" : ["effect-specific-type", "monte-carlo-iterations", "monte-carlo-use-base-pixel", "monte-carlo-prefer-closer-pixels",
-                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat",
+                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat", "liquid-glass-blur-mode",
                    "dual-kawase-mode",
                    "additional-settings-label"]
       },
@@ -720,6 +720,19 @@
         "tooltip": "How texture coordinates outside the actor are sampled."
     },
 
+    "liquid-glass-blur-mode": {
+        "type": "combobox",
+        "default": "auto",
+        "options": {
+            "Automatic (optimized pyramid where supported)": "auto",
+            "Optimized pyramid (where supported)": "pyramid",
+            "Legacy (full resolution)": "stable"
+        },
+        "description": "Blur implementation",
+        "dependency" : "effect-specific-type=1",
+        "tooltip": "Choose which Dual Kawase implementation is used for Liquid Glass backdrop blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
+    },
+
     "dual-kawase-mode": {
         "type": "combobox",
         "default": "auto",
@@ -730,7 +743,7 @@
         },
         "description": "Dual Kawase implementation",
         "dependency" : "effect-specific-type=2",
-        "tooltip": "Choose which Dual Kawase implementation is used by Dual Kawase and Liquid Glass blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
+        "tooltip": "Choose which Dual Kawase implementation is used by Dual Kawase blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
     },
 
     "overview-opacity": {

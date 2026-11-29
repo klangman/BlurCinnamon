@@ -118,13 +118,21 @@ const DualKawaseMode = {
    Stable: "stable",
 };
 
-function useKawasePyramid(hasViewport = false) {
-   const mode = settings?.dualKawaseMode ?? DualKawaseMode.Auto;
+function useKawasePyramidForMode(mode, hasViewport = false) {
+   mode = mode ?? DualKawaseMode.Auto;
    if (mode === DualKawaseMode.Stable)
       return false;
    if (mode === DualKawaseMode.Auto && !Kawase.isDefaultSupported())
       return false;
    return hasViewport || Kawase.supportsActor(null);
+}
+
+function useKawasePyramid(hasViewport = false) {
+   return useKawasePyramidForMode(settings?.dualKawaseMode, hasViewport);
+}
+
+function useLiquidGlassKawasePyramid(hasViewport = true) {
+   return useKawasePyramidForMode(settings?.liquidGlassBlurMode, hasViewport);
 }
 
 function dualKawaseKind(hasViewport = false) {
@@ -2293,7 +2301,7 @@ class BlurBase {
    }
 
    _aquireLiquidGlassEffect(radius, grain) {
-      const usePyramid = useKawasePyramid(true);
+      const usePyramid = useLiquidGlassKawasePyramid(true);
       if (BlurBase.liquidGlassEffectCache.length > 0) {
          let effect = BlurBase.liquidGlassEffectCache.pop();
          effect.use_kawase_pyramid = usePyramid;
@@ -2522,7 +2530,7 @@ class BlurBase {
       if (useViewport) {
          viewport = new St.Group({clip_to_allocation: true});
          // Wait for the visible rect before preparing pyramid buffers.
-         if (blurEffect instanceof Kawase.PyramidEffect || (useKawasePyramid(true) && isLiquidGlassBlurType(blurType)))
+         if (blurEffect instanceof Kawase.PyramidEffect || (useLiquidGlassKawasePyramid(true) && isLiquidGlassBlurType(blurType)))
             viewport.set_size(0, 0);
          let sceneClone = new Clutter.Clone({source: background, reactive: false});
          viewport.add_child(sceneClone);
@@ -2719,8 +2727,8 @@ class BlurBase {
    _updateViewportEffects(background, viewport, opacity, blendColor, blurType, radius, saturation, grain) {
       let curEffect = this._getBlurEffect(viewport);
       let effectType = staticBlurType(blurType);
-      const wantsPyramid = useKawasePyramid(true) &&
-         (effectType === BlurType.DualKawase || effectType === BlurType.LiquidGlass);
+      const wantsPyramid = (effectType === BlurType.DualKawase && useKawasePyramid(true)) ||
+         (effectType === BlurType.LiquidGlass && useLiquidGlassKawasePyramid(true));
       if (wantsPyramid && !viewport._blurCinnamonVisibleRect && !viewport._blurCinnamonSamplingRect)
          viewport.set_size(0, 0);
       if (effectType === BlurType.Simple && !(curEffect instanceof Clutter.BlurEffect)) {
@@ -2764,7 +2772,7 @@ class BlurBase {
          curEffect.prefer_closer_pixels = settings.montecarloPerferCloserPixels;
       }
       if (curEffect instanceof Refraction.RefractionEffect) {
-         curEffect.use_kawase_pyramid = useKawasePyramid(true);
+         curEffect.use_kawase_pyramid = useLiquidGlassKawasePyramid(true);
          applyLiquidGlassSettings(curEffect, radius);
       }
       if (curEffect instanceof EffectPool.EffectBase || curEffect instanceof Kawase.PyramidEffect) {
@@ -7607,7 +7615,7 @@ class BlurDesklets extends BlurBase {
    // A string that changes whenever a global, blur type specific setting used by the given blur type changes
    _getExtraEffectSignature(blurType, radius) {
       if (isLiquidGlassBlurType(blurType))
-         return `${settings.dualKawaseMode}/${JSON.stringify( getLiquidGlassParams(radius) )}`;
+         return `${settings.liquidGlassBlurMode}/${JSON.stringify( getLiquidGlassParams(radius) )}`;
       if (blurType === BlurType.DualKawase || blurType === BlurType.DynamicDK)
          return settings.dualKawaseMode;
       if (blurType === BlurType.MonteCarlo || blurType === BlurType.DynamicMC)
@@ -7790,6 +7798,7 @@ class BlurSettings {
       this.bind('liquid-glass-shadow', 'liquidGlassShadow', blurChanged);
       this.bind('liquid-glass-rgb-fringing', 'liquidGlassRgbFringing', blurChanged);
       this.bind('liquid-glass-texture-repeat', 'liquidGlassTextureRepeat', blurChanged);
+      this.bind('liquid-glass-blur-mode', 'liquidGlassBlurMode', liquidGlassBlurModeChanged);
 
       this.bind('overview-opacity',    'overviewOpacity');
       this.bind('overview-blurType',   'overviewBlurType');
@@ -8059,9 +8068,16 @@ function grainChanged() {
 }
 
 function dualKawaseModeChanged() {
-   EffectPool.drainPool(BlurBase.liquidGlassEffectCache);
    blurChanged();
    EffectPool.drainPool(BlurBase.dualKawaseEffectCache);
+   DualKawaseBlur.drainPools();
+   Kawase.drainIdlePools();
+   Utils.scheduleFramebufferGC();
+}
+
+function liquidGlassBlurModeChanged() {
+   EffectPool.drainPool(BlurBase.liquidGlassEffectCache);
+   blurChanged();
    DualKawaseBlur.drainPools();
    Kawase.drainIdlePools();
    Utils.scheduleFramebufferGC();
