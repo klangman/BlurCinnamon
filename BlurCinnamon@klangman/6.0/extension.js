@@ -279,9 +279,38 @@ function isLiquidGlassBlurType(blurType) {
    return blurType === BlurType.LiquidGlass || blurType === BlurType.DynamicLG;
 }
 
+// Inline style that hides the theme's border, but keeps its width so nothing changes size
+const HIDE_THEME_BORDER_STYLE = "border-image: none; border-color: transparent;";
+
+// The inline style to add to a tooltip, menu, notification, etc. that is blurred with blurType. Liquid Glass draws its
+// rim lighting along the outer edge, where the theme's border would cover it. The other blur types have no edge of
+// their own, so they keep the border. The result depends on the blur type and the "Hide theme borders" setting, so it
+// has to be applied again when either changes.
+function themeBorderStyle(blurType) {
+   return (settings.liquidGlassHideThemeBorders && isLiquidGlassBlurType(blurType)) ? HIDE_THEME_BORDER_STYLE : "";
+}
+
 // The "Blur intensity" setting acts as a percentage (0-100), scale it to the Liquid Glass maximum blur radius
 function liquidGlassBlurRadius(radius) {
    return Math.min(Refraction.MAX_BLUR_RADIUS, Math.max(0, radius) * Refraction.MAX_BLUR_RADIUS / 100);
+}
+
+// The fresnel_angle (in degrees) of the Liquid Glass glare for the "Glare direction" setting. The glare lights the
+// edge facing that way (0 is the top edge) and, a bit dimmer, the one opposite. panelPosition is the Panel.PanelLoc
+// of the panel the glass is for, or undefined when it isn't a panel's: "auto" lights the panel edge that faces the
+// desktop, and the top edge of anything else.
+function liquidGlassFresnelAngle(panelPosition) {
+   // A diagonal axis lights all 4 sides
+   if (settings.liquidGlassGlareDirection === "all")
+      return -45;
+   if (settings.liquidGlassGlareDirection === "auto") {
+      switch (panelPosition) {
+         case Panel.PanelLoc.top:   return 180;
+         case Panel.PanelLoc.left:  return 90;
+         case Panel.PanelLoc.right: return -90;
+      }
+   }
+   return 0;
 }
 
 // The Liquid Glass effect parameters based on the current settings and the given blur "radius" setting
@@ -295,6 +324,7 @@ function getLiquidGlassParams(radius) {
       falloff: settings.liquidGlassFalloff,
       gloss: settings.liquidGlassGloss,
       specular_strength: settings.liquidGlassSpecularStrength,
+      fresnel_angle: liquidGlassFresnelAngle(),   // BlurPanels._syncGlareDirection() sets the panels' own angle
       edge_shadow: settings.liquidGlassEdgeShadow,
       edge_glow: settings.liquidGlassEdgeGlow,
       tint: 0,   // The generic Tint strength and Tint color settings provide the tinting
@@ -3189,11 +3219,14 @@ class BlurOSD extends BlurBase {
       }
    }
 
-   _syncActorStyle(actor, transparent) {
+   _syncActorStyle(actor, transparent, blurType) {
       if (!actor) return;
-      if (transparent && settings.allowTransparentColorOSD && !actor._blurCinnamonData) {
-         const originalStyle = actor.get_style();
-         actor._blurCinnamonData = { original_style: originalStyle };
+      const borderStyle = themeBorderStyle(blurType);
+      if (transparent && settings.allowTransparentColorOSD &&
+          (!actor._blurCinnamonData || actor._blurCinnamonData.border_style !== borderStyle)) {
+         // When only the border style changed, start again from the style the actor had before ours
+         const originalStyle = actor._blurCinnamonData ? actor._blurCinnamonData.original_style : actor.get_style();
+         actor._blurCinnamonData = { original_style: originalStyle, border_style: borderStyle };
 
          let base = originalStyle ? originalStyle.trim() : "";
          if (base.length > 0 && !base.endsWith(";"))
@@ -3202,7 +3235,7 @@ class BlurOSD extends BlurBase {
             "background-gradient-direction: vertical; " +
             "background-gradient-start: transparent; " +
             "background-gradient-end: transparent; " +
-            "background: transparent;";
+            "background: transparent; " + borderStyle;
          actor.set_style(base.length > 0 ? `${base} ${transparentStyle}` : transparentStyle);
       } else if ((!transparent || !settings.allowTransparentColorOSD) && actor._blurCinnamonData) {
          actor.set_style(actor._blurCinnamonData.original_style);
@@ -3219,7 +3252,7 @@ class BlurOSD extends BlurBase {
       const [, , blurType, radius] = values;
       const parts = [...values, settings.allowTransparentColorOSD, settings.dualKawaseMode];
       if (isLiquidGlassBlurType(blurType))
-         parts.push(settings.liquidGlassBlurMode, ...Object.values(getLiquidGlassParams(radius)));
+         parts.push(settings.liquidGlassBlurMode, settings.liquidGlassHideThemeBorders, ...Object.values(getLiquidGlassParams(radius)));
       else if (staticBlurType(blurType) === BlurType.MonteCarlo)
          parts.push(settings.montecarloIterations, settings.montecarloUseBasePixel, settings.montecarloPerferCloserPixels);
       return parts.join("|");
@@ -3270,7 +3303,7 @@ class BlurOSD extends BlurBase {
             if (isDynamicBlurType(state.blurType) && (!wasVisible || clipChanged || needsCloneRefresh))
                cloneWindowsForBackgroundNow(state.background, state.background._blurCinnamonDesktopOnly);
             if (!wasVisible)
-               this._syncActorStyle(state.actor, true);
+               this._syncActorStyle(state.actor, true, state.blurType);
          }
          return false;
       });
@@ -3308,7 +3341,7 @@ class BlurOSD extends BlurBase {
             state.settingsKey = settingsKey;
             // Margin or theme transparency may have changed; force the next _setClip() to apply.
             state.lastClip = null;
-            this._syncActorStyle(state.actor, state.background.visible);
+            this._syncActorStyle(state.actor, state.background.visible, blurType);
          }
 
          // Repeated slider updates (e.g. holding volume/brightness) reuse the active
@@ -3387,7 +3420,7 @@ class BlurOSD extends BlurBase {
 
       // A native destroy needs resource cleanup, but no CSS restoration.
       if (restoreStyle)
-         this._syncActorStyle(state.actor, false);
+         this._syncActorStyle(state.actor, false, state.blurType);
       else
          delete state.actor._blurCinnamonData;
 
@@ -3507,13 +3540,13 @@ class BlurClassicSwitcher extends BlurBase {
    _showBackground(switcher) {
       let actor = switcher._appList.actor;
       if (actor) {
+         let [opacity, blendColor, blurType, radius, saturation, grain] = this._getSettings(settings.appswitcherOverride);
          if (settings.allowTransparentColorSwitcher) {
             actor.set_style( "background-gradient-direction: vertical; background-gradient-start: transparent; " +
-                             "background-gradient-end: transparent; background: transparent;" );
+                             "background-gradient-end: transparent; background: transparent; " + themeBorderStyle(blurType) );
          }
 
          // Create the effects and the background actor to apply to effects to
-         let [opacity, blendColor, blurType, radius, saturation, grain] = this._getSettings(settings.appswitcherOverride);
          this._blurType = blurType
          let useViewport = this._wantsViewport(blurType);
          this._background = this._createBackgroundAndEffects(opacity, blendColor, blurType, radius, saturation, grain, getBackgroundParent(), 10, true, true, useViewport);
@@ -3884,11 +3917,22 @@ class BlurPanels extends BlurBase {
       }
    }
 
+   // Point the Liquid Glass glare the right way for the panel's position. Called from _setClip(), since that runs
+   // after the effect is created or updated and also when the panel is moved to another screen edge (Cinnamon keeps
+   // the same Panel object then).
+   _syncGlareDirection(panel) {
+      let blurredPanel = panel.__blurredPanel;
+      let blurEffect = this._getBlurEffect(blurredPanel.viewport || blurredPanel.background);
+      if (blurEffect instanceof Refraction.RefractionEffect)
+         blurEffect.fresnel_angle = liquidGlassFresnelAngle(panel.panelPosition);
+   }
+
    _setClip(panel){
       if (panel && panel.__blurredPanel && panel.__blurredPanel.background) {
          let actor = panel.actor;
          let background = panel.__blurredPanel.background;
          let viewport = panel.__blurredPanel.viewport;
+         this._syncGlareDirection(panel);
          if (actor.is_visible()) {
             this._applyBackgroundClip(background, viewport, ...getPanelRect(actor));
          } else {
@@ -4836,7 +4880,7 @@ class BlurPopupMenus extends BlurBase {
       this._reapplyAccentActorsStyle(menu);
 
       if (!menu.box._blurCinnamonData) {
-         this._applyActorStyle(menu.box, this._boxColor);
+         this._applyActorStyle(menu.box, this._boxColor, this._getBorderStyle());
       }
    }
 
@@ -4863,7 +4907,7 @@ class BlurPopupMenus extends BlurBase {
 
             // Adjust the menu transparency and color for the menu box if required
             if (!menu.box._blurCinnamonData) {
-               this._applyActorStyle(menu.box, this._boxColor);
+               this._applyActorStyle(menu.box, this._boxColor, this._getBorderStyle());
             }
 
             this._updateMenuCornerRadius(menu);
@@ -4874,12 +4918,15 @@ class BlurPopupMenus extends BlurBase {
             // and PopupSubMenu._needsScrollbar() sees no max-height, so sub-menu scrollbars are disabled
             // (see cinnamon-spices-extensions issue #1117, Radio3.0 applet). setMaxHeight() resets the style on
             // every open, but guard against duplicating our fragment in case a menu overrides setMaxHeight().
-            let curStyle = menu.actor.get_style() || "";
+            // The border fragment is always redone, since the blur type may have changed since the last open.
+            let curStyle = (menu.actor.get_style() || "").replace(HIDE_THEME_BORDER_STYLE, "").trimEnd();
             if (!curStyle.includes(MENU_TRANSPARENT_STYLE)) {
-               if (curStyle.length > 0 && !curStyle.trimEnd().endsWith(";"))
+               if (curStyle.length > 0 && !curStyle.endsWith(";"))
                   curStyle += ";";
-               menu.actor.set_style( (curStyle.length > 0 ? curStyle + " " : "") + MENU_TRANSPARENT_STYLE );
+               curStyle += (curStyle.length > 0 ? " " : "") + MENU_TRANSPARENT_STYLE;
             }
+            const borderStyle = themeBorderStyle(blurType);
+            menu.actor.set_style(borderStyle ? curStyle + " " + borderStyle : curStyle);
          }
 
          this._cancelMenuReclip();
@@ -4942,7 +4989,7 @@ class BlurPopupMenus extends BlurBase {
       if (menu.box._blurCinnamonData) {
          this._reapplyActorChildrenStyle(menu.actor);
          // menu.box will have been detected as an accent actor, this will reset the menu.box to the correct color
-         this._applyActorStyle(menu.box, color);
+         this._applyActorStyle(menu.box, color, this._getBorderStyle());
       }
    }
 
@@ -4968,12 +5015,18 @@ class BlurPopupMenus extends BlurBase {
       menu._blurCinnamonAccentActors.length = writeIdx;
    }
 
-   _applyActorStyle(actor, color) {
+   // Style that hides the theme's border on the menu itself (not its accent actors) when using Liquid Glass
+   _getBorderStyle() {
+      return themeBorderStyle(this._getSettings(settings.popupOverride)[2]);
+   }
+
+   _applyActorStyle(actor, color, extraStyle = "") {
       let style = actor.get_style();
       let rgba = `rgba(${color.red}, ${color.green}, ${color.blue}, ${color.alpha/255.0})`;
       if (actor._blurCinnamonData &&
           style === actor._blurCinnamonData.applied_entry_style &&
-          actor._blurCinnamonData.applied_rgba === rgba) {
+          actor._blurCinnamonData.applied_rgba === rgba &&
+          actor._blurCinnamonData.applied_extra === extraStyle) {
          return;
       }
       if (!actor._blurCinnamonData || style !== actor._blurCinnamonData.applied_entry_style) {
@@ -4985,10 +5038,11 @@ class BlurPopupMenus extends BlurBase {
       let originalStyle = actor._blurCinnamonData.original_entry_style ?? "";
       if (originalStyle.length > 0 && !originalStyle.trimEnd().endsWith(";"))
          originalStyle += ";";
-      let appliedStyle = originalStyle + (originalStyle.length > 0 ? " " : "") + `background-gradient-direction: vertical; background-gradient-start: ${rgba}; background-gradient-end: ${rgba};`;
+      let appliedStyle = originalStyle + (originalStyle.length > 0 ? " " : "") + `background-gradient-direction: vertical; background-gradient-start: ${rgba}; background-gradient-end: ${rgba};` + (extraStyle ? " " + extraStyle : "");
       // Identify CSS exactly so reapplication never rebases it
       actor._blurCinnamonData.applied_entry_style = appliedStyle;
       actor._blurCinnamonData.applied_rgba = rgba;
+      actor._blurCinnamonData.applied_extra = extraStyle;
       actor.set_style(appliedStyle);
       return;
    }
@@ -5667,7 +5721,7 @@ class BlurNotifications extends BlurBase {
       }
       if (base.length > 0 && !base.trimEnd().endsWith(";"))
          base += ";";
-      const applied = (base.length > 0 ? base + " " : "") + NOTIFICATION_TRANSPARENT_STYLE;
+      const applied = (base.length > 0 ? base + " " : "") + NOTIFICATION_TRANSPARENT_STYLE + " " + themeBorderStyle(this._blurType);
       if (actor.get_style() !== applied)
          actor.set_style(applied);
    }
@@ -6169,7 +6223,7 @@ class BlurTooltips extends BlurBase {
          if (settings.allowTransparentColorTooltips) {
             actor.set_style(
                "background-gradient-direction: vertical; background-gradient-start: transparent; " +
-               "background-gradient-end: transparent;    background: transparent;"
+               "background-gradient-end: transparent;    background: transparent; " + themeBorderStyle(blurType)
             );
          }
 
@@ -7920,12 +7974,14 @@ class BlurSettings {
       this.bind('liquid-glass-falloff', 'liquidGlassFalloff', blurChanged);
       this.bind('liquid-glass-gloss', 'liquidGlassGloss', blurChanged);
       this.bind('liquid-glass-specular-strength', 'liquidGlassSpecularStrength', blurChanged);
+      this.bind('liquid-glass-glare-direction', 'liquidGlassGlareDirection', blurChanged);
       this.bind('liquid-glass-edge-shadow', 'liquidGlassEdgeShadow', blurChanged);
       this.bind('liquid-glass-edge-glow', 'liquidGlassEdgeGlow', blurChanged);
       this.bind('liquid-glass-backdrop-zoom', 'liquidGlassBackdropZoom', blurChanged);
       this.bind('liquid-glass-shadow', 'liquidGlassShadow', blurChanged);
       this.bind('liquid-glass-rgb-fringing', 'liquidGlassRgbFringing', blurChanged);
       this.bind('liquid-glass-texture-repeat', 'liquidGlassTextureRepeat', blurChanged);
+      this.bind('liquid-glass-hide-theme-borders', 'liquidGlassHideThemeBorders', blurChanged);
       this.bind('liquid-glass-blur-mode', 'liquidGlassBlurMode', liquidGlassBlurModeChanged);
 
       this.bind('overview-opacity',    'overviewOpacity');

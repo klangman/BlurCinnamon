@@ -45,7 +45,7 @@
          "type" : "section",
          "title" : "Additional effect specific settings",
          "keys" : ["effect-specific-type", "monte-carlo-iterations", "monte-carlo-use-base-pixel", "monte-carlo-prefer-closer-pixels",
-                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-reach", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-specular-strength", "liquid-glass-edge-shadow", "liquid-glass-edge-glow", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat", "liquid-glass-blur-mode",
+                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-reach", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-specular-strength", "liquid-glass-glare-direction", "liquid-glass-edge-shadow", "liquid-glass-edge-glow", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat", "liquid-glass-hide-theme-borders", "liquid-glass-blur-mode",
                    "dual-kawase-mode",
                    "additional-settings-label"]
       },
@@ -640,7 +640,7 @@
         "default": 4.8,
         "step": 0.1,
         "dependency" : "effect-specific-type=1",
-        "tooltip": "How far the refraction eases inward from the glass edge."
+        "tooltip": "How far the refraction eases inward from the glass edge. Limited by the corner radius on rounded surfaces; use Refraction reach to go further."
     },
 
     "liquid-glass-reach": {
@@ -653,7 +653,7 @@
         "default": 0,
         "step": 1,
         "dependency" : "effect-specific-type=1",
-        "tooltip": "How far the refraction bends inward past the corner radius without creasing (0 keeps it at the rim)."
+        "tooltip": "How far the refraction bends inward past the corner radius without creasing (0 keeps it at the rim). On rounded surfaces it has no effect until it is larger than the corner radius; on square corners, until it is larger than the rim."
     },
 
     "liquid-glass-falloff": {
@@ -695,6 +695,19 @@
         "tooltip": "Strength of the white specular highlight along the lit glass edges (0 disables it)."
     },
 
+    "liquid-glass-glare-direction": {
+        "type": "combobox",
+        "default": "auto",
+        "options": {
+            "Automatic (panels light the edge facing the desktop)": "auto",
+            "From above": "above",
+            "All edges": "all"
+        },
+        "description": "Glare direction",
+        "dependency" : "effect-specific-type=1",
+        "tooltip": "Which edges of the glass catch the Fresnel and Specular glare. Automatic lights the edge of each panel that faces the desktop, and lights everything else from above. From above lights the top and bottom edges of everything. All edges lights all four sides, fading out at two opposite corners."
+    },
+
     "liquid-glass-edge-shadow": {
         "type" : "custom",
         "file" : "CustomWidgets.py",
@@ -705,7 +718,7 @@
         "default": 0.70,
         "step": 0.01,
         "dependency" : "effect-specific-type=1",
-        "tooltip": "Thin dark outline along the straight side edges, defining the glass on light backgrounds."
+        "tooltip": "Thin dark outline along the straight edges that the glare doesn't light, defining the glass on light backgrounds."
     },
 
     "liquid-glass-edge-glow": {
@@ -770,6 +783,14 @@
         "description": "Edge behavior",
         "dependency" : "effect-specific-type=1",
         "tooltip": "How texture coordinates outside the actor are sampled."
+    },
+
+    "liquid-glass-hide-theme-borders": {
+        "type": "switch",
+        "description": "Hide theme borders",
+        "default": true,
+        "dependency" : "effect-specific-type=1",
+        "tooltip": "Hide the theme's border on tooltips, popup menus, notifications, the OSD and the standard Alt-Tab switcher when they use Liquid Glass, so that it doesn't cover the lighting along the glass edge. Other blur types keep the theme's border. Has no effect on a component when its option to override some of the theme settings is disabled."
     },
 
     "liquid-glass-blur-mode": {
