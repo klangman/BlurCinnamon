@@ -45,7 +45,7 @@
          "type" : "section",
          "title" : "Additional effect specific settings",
          "keys" : ["effect-specific-type", "monte-carlo-iterations", "monte-carlo-use-base-pixel", "monte-carlo-prefer-closer-pixels",
-                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-reach", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-specular-strength", "liquid-glass-edge-shadow", "liquid-glass-edge-glow", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat",
+                   "liquid-glass-strength", "liquid-glass-edge-size", "liquid-glass-rim-width", "liquid-glass-reach", "liquid-glass-falloff", "liquid-glass-gloss", "liquid-glass-specular-strength", "liquid-glass-edge-shadow", "liquid-glass-edge-glow", "liquid-glass-backdrop-zoom", "liquid-glass-shadow", "liquid-glass-rgb-fringing", "liquid-glass-texture-repeat", "liquid-glass-blur-mode",
                    "dual-kawase-mode",
                    "additional-settings-label"]
       },
@@ -772,6 +772,19 @@
         "tooltip": "How texture coordinates outside the actor are sampled."
     },
 
+    "liquid-glass-blur-mode": {
+        "type": "combobox",
+        "default": "auto",
+        "options": {
+            "Automatic (optimized pyramid where supported)": "auto",
+            "Optimized pyramid (where supported)": "pyramid",
+            "Legacy (full resolution)": "stable"
+        },
+        "description": "Blur implementation",
+        "dependency" : "effect-specific-type=1",
+        "tooltip": "Choose which Dual Kawase implementation is used for Liquid Glass backdrop blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
+    },
+
     "dual-kawase-mode": {
         "type": "combobox",
         "default": "auto",
@@ -782,7 +795,7 @@
         },
         "description": "Dual Kawase implementation",
         "dependency" : "effect-specific-type=2",
-        "tooltip": "Choose which Dual Kawase implementation is used by Dual Kawase and Liquid Glass blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
+        "tooltip": "Choose which Dual Kawase implementation is used by Dual Kawase blur. The optimized pyramid blurs at lower resolutions for better GPU performance with similar visual quality. Automatic uses it on Cinnamon versions where it is supported and falls back to the legacy full-resolution filter otherwise. Choose Legacy if you prefer the original behavior or notice visual issues."
     },
 
     "overview-opacity": {
@@ -1734,9 +1747,9 @@
     "windows-titlebar-blur": {
         "type": "switch",
         "default": false,
-        "description": "Blur window title bars (please read tooltip)",
+        "description": "Blur window title bars drawn by Cinnamon (X11, please read tooltip)",
         "dependency" : "enable-window-effects & component-selector=9 & !is-wayland",
-        "tooltip": "When enabled, the title bar area under most windows will be blurred excluding GTK4 windows and windows with custom title bars. This behaves like \"Default window settings\" entry above and even uses its settings, but with this option only title bar areas are blurred rather than the entire window. Note: The title bar blurring will only be visible when the title bars are configured to be semi-transparent which MUST be done using CSS. See the Blur Cinnamon website for instructions."
+        "tooltip": "When enabled, the title bar area of windows whose title bar is drawn by Cinnamon (using the window border theme) will be blurred. Applications that draw their own title bar or header bar (most GNOME style GTK3 applications, and GTK4 applications) are not blurred. This behaves like \"Default window settings\" entry above and even uses its settings, but with this option only title bar areas are blurred rather than the entire window. Note: To make the title bars semi-transparent so the blur is visible, this option adds an @import line to the top of ~/.config/gtk-3.0/gtk.css. Cinnamon reads that file when it starts, so restart Cinnamon after changing this option. If you added your own title bar CSS to gtk.css from the Blur Cinnamon website, remove it."
     },
 
     "windows-rounded-corners-sync": {

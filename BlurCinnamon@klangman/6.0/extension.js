@@ -118,13 +118,21 @@ const DualKawaseMode = {
    Stable: "stable",
 };
 
-function useKawasePyramid(hasViewport = false) {
-   const mode = settings?.dualKawaseMode ?? DualKawaseMode.Auto;
+function useKawasePyramidForMode(mode, hasViewport = false) {
+   mode = mode ?? DualKawaseMode.Auto;
    if (mode === DualKawaseMode.Stable)
       return false;
    if (mode === DualKawaseMode.Auto && !Kawase.isDefaultSupported())
       return false;
    return hasViewport || Kawase.supportsActor(null);
+}
+
+function useKawasePyramid(hasViewport = false) {
+   return useKawasePyramidForMode(settings?.dualKawaseMode, hasViewport);
+}
+
+function useLiquidGlassKawasePyramid(hasViewport = true) {
+   return useKawasePyramidForMode(settings?.liquidGlassBlurMode, hasViewport);
 }
 
 function dualKawaseKind(hasViewport = false) {
@@ -2298,7 +2306,7 @@ class BlurBase {
    }
 
    _aquireLiquidGlassEffect(radius, grain) {
-      const usePyramid = useKawasePyramid(true);
+      const usePyramid = useLiquidGlassKawasePyramid(true);
       if (BlurBase.liquidGlassEffectCache.length > 0) {
          let effect = BlurBase.liquidGlassEffectCache.pop();
          effect.use_kawase_pyramid = usePyramid;
@@ -2529,7 +2537,7 @@ class BlurBase {
       if (useViewport) {
          viewport = new St.Group({clip_to_allocation: true});
          // Wait for the visible rect before preparing pyramid buffers.
-         if (blurEffect instanceof Kawase.PyramidEffect || (useKawasePyramid(true) && isLiquidGlassBlurType(blurType)))
+         if (blurEffect instanceof Kawase.PyramidEffect || (useLiquidGlassKawasePyramid(true) && isLiquidGlassBlurType(blurType)))
             viewport.set_size(0, 0);
          let sceneClone = new Clutter.Clone({source: background, reactive: false});
          viewport.add_child(sceneClone);
@@ -2749,8 +2757,8 @@ class BlurBase {
    _updateViewportEffects(background, viewport, opacity, blendColor, blurType, radius, saturation, grain) {
       let curEffect = this._getBlurEffect(viewport);
       let effectType = staticBlurType(blurType);
-      const wantsPyramid = useKawasePyramid(true) &&
-         (effectType === BlurType.DualKawase || effectType === BlurType.LiquidGlass);
+      const wantsPyramid = (effectType === BlurType.DualKawase && useKawasePyramid(true)) ||
+         (effectType === BlurType.LiquidGlass && useLiquidGlassKawasePyramid(true));
       if (wantsPyramid && !viewport._blurCinnamonVisibleRect && !viewport._blurCinnamonSamplingRect)
          viewport.set_size(0, 0);
 
@@ -2811,7 +2819,7 @@ class BlurBase {
          curEffect.prefer_closer_pixels = settings.montecarloPerferCloserPixels;
       }
       if (curEffect instanceof Refraction.RefractionEffect) {
-         curEffect.use_kawase_pyramid = useKawasePyramid(true);
+         curEffect.use_kawase_pyramid = useLiquidGlassKawasePyramid(true);
          applyLiquidGlassSettings(curEffect, radius);
       }
       if (curEffect instanceof EffectPool.EffectBase || curEffect instanceof Kawase.PyramidEffect) {
@@ -3211,7 +3219,7 @@ class BlurOSD extends BlurBase {
       const [, , blurType, radius] = values;
       const parts = [...values, settings.allowTransparentColorOSD, settings.dualKawaseMode];
       if (isLiquidGlassBlurType(blurType))
-         parts.push(...Object.values(getLiquidGlassParams(radius)));
+         parts.push(settings.liquidGlassBlurMode, ...Object.values(getLiquidGlassParams(radius)));
       else if (staticBlurType(blurType) === BlurType.MonteCarlo)
          parts.push(settings.montecarloIterations, settings.montecarloUseBasePixel, settings.montecarloPerferCloserPixels);
       return parts.join("|");
@@ -3644,7 +3652,9 @@ class BlurPanels extends BlurBase {
          this._maximizeSignalManager.connect(global.window_manager, "switch-workspace", this._on_workspace_switch, this);
          this._maximizeSignalManager.connect(global.window_manager, "destroy", this._on_window_removed, this);
          this._maximizeSignalManager.connect(global.window_manager, "map", this._on_window_mapped, this);
-         //this._maximizeSignalManager.connect(global.screen, "window-monitor-changed", this.windowMonitorChanged, this);
+         // A maximized window can move to another monitor after it was mapped (e.g. Firefox restoring its session
+         // geometry) or later on (keyboard shortcut), so both monitors' panels need to be checked again (see #63)
+         this._maximizeSignalManager.connect(global.display, "window-entered-monitor", this._on_window_entered_monitor, this);
          this._maximizeSignalManager.connect(global.screen, "window-workspace-changed", this._on_window_workspace_changed, this);
          // If there are panels to make transparent, then do it now.
          if (this._blurredPanels.length) {
@@ -3674,6 +3684,17 @@ class BlurPanels extends BlurBase {
          if (this._windowIsMaximized(metaWindow)) {
             this._setupPanelTransparencyOnMonitor(metaWindow.get_monitor());
          }
+      }
+   }
+
+   // A window has moved onto another monitor. Its new monitor is already set (get_monitor()), so redoing all monitors
+   // updates both the monitor it left and the one it entered.
+   _on_window_entered_monitor(display, monitorIndex, metaWindow) {
+      if (this._blurredPanels.length === 0)
+         return;
+      let workspace = global.workspace_manager.get_active_workspace();
+      if (metaWindow && this._windowIsMaximized(metaWindow) && metaWindow.located_on_workspace(workspace)) {
+         this._setupPanelTransparencyOnAllMonitors();
       }
    }
 
@@ -7718,7 +7739,7 @@ class BlurDesklets extends BlurBase {
    // A string that changes whenever a global, blur type specific setting used by the given blur type changes
    _getExtraEffectSignature(blurType, radius) {
       if (isLiquidGlassBlurType(blurType))
-         return `${settings.dualKawaseMode}/${JSON.stringify( getLiquidGlassParams(radius) )}`;
+         return `${settings.liquidGlassBlurMode}/${JSON.stringify( getLiquidGlassParams(radius) )}`;
       if (blurType === BlurType.DualKawase || blurType === BlurType.DynamicDK)
          return settings.dualKawaseMode;
       if (blurType === BlurType.MonteCarlo || blurType === BlurType.DynamicMC)
@@ -7905,6 +7926,7 @@ class BlurSettings {
       this.bind('liquid-glass-shadow', 'liquidGlassShadow', blurChanged);
       this.bind('liquid-glass-rgb-fringing', 'liquidGlassRgbFringing', blurChanged);
       this.bind('liquid-glass-texture-repeat', 'liquidGlassTextureRepeat', blurChanged);
+      this.bind('liquid-glass-blur-mode', 'liquidGlassBlurMode', liquidGlassBlurModeChanged);
 
       this.bind('overview-opacity',    'overviewOpacity');
       this.bind('overview-blurType',   'overviewBlurType');
@@ -8004,7 +8026,7 @@ class BlurSettings {
 
       this.bind('windows-inclusion-list', 'windowInclusionList', updateWindowEffects);
       this.bind('windows-atrifact-mitigation', 'windowArtifactMitigation', updateArtifactMitigation);
-      this.bind('windows-titlebar-blur', `windowsTitlebarBlur`, updateWindowEffects);
+      this.bind('windows-titlebar-blur', `windowsTitlebarBlur`, titlebarBlurChanged);
       this.bind('windows-rounded-corners-sync', 'windowsRoundedCornersSync', updateWindowEffects);
       this.bind('windows-opaque-maximized', 'windowsOpaqueMaximized', updateWindowEffects);
 
@@ -8113,6 +8135,86 @@ function updatePopupEffects() {
    }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Generated GTK3 stylesheet
+//
+// Title bar only window blur (X11 only, see "windows-titlebar-blur") is only visible once the title bars are
+// translucent. Muffin draws server side decoration title bars inside the Cinnamon process, using GTK style contexts
+// that read the user's ~/.config/gtk-3.0/gtk.css, so a generated stylesheet makes them translucent. It's pulled in by
+// an @import line at the top of that gtk.css, which is there while the option is enabled. GTK only reads gtk.css when
+// a process starts (or the GTK theme changes), so a change takes effect at the next Cinnamon restart.
+
+const GTK_CSS_MARKER = "/* Added by Blur Cinnamon */";
+
+function getGtkCssPath() {
+   return GLib.build_filenamev([GLib.get_user_config_dir(), "blur-cinnamon", "gtk3.css"]);
+}
+
+// Title bar only blur is X11 only (the option is hidden under Wayland)
+function gtkTitlebarCssEnabled() {
+   return !!(settings && settings.enableWindowEffects && settings.windowsTitlebarBlur && !Meta.is_wayland_compositor());
+}
+
+function buildGtkTitlebarCss() {
+   return `/* ---- Title bar blur ----
+ * Makes GTK3 header bars translucent so the title bar blur shows through them. */
+
+/* Only server side decoration title bars, keeping the theme's corner radius. Muffin draws those itself, inside the
+ * Cinnamon process, with GTK style contexts for "window.ssd > decoration > headerbar.titlebar" that pick up the
+ * user's gtk.css (see meta_theme_create_style_info()). Client side decorated windows have decorated == false, so
+ * they never get a title bar blur, and a translucent header bar there would only show what's behind the window
+ * unblurred. Not fully transparent: the title bar controls fade with the header bar's background alpha, and would
+ * disappear at 0. */
+.ssd headerbar.titlebar {
+   background-color: rgba(0, 0, 0, 0.5);
+   border: none;
+   box-shadow: none;
+}
+`;
+}
+
+// Regenerate the stylesheet from the enabled sections, and add or remove its @import in the user's gtk.css.
+// remove: take the @import out whatever is enabled (Blur Cinnamon is being disabled).
+function syncGtkCss(remove = false) {
+   try {
+      let sections = [];
+      if (!remove && gtkTitlebarCssEnabled())
+         sections.push(buildGtkTitlebarCss());
+
+      let cssPath = getGtkCssPath();
+      let gtkCssFile = Gio.File.new_for_path(GLib.build_filenamev([GLib.get_user_config_dir(), "gtk-3.0", "gtk.css"]));
+      let contents = "";
+      if (gtkCssFile.query_exists(null)) {
+         let [ok, bytes] = gtkCssFile.load_contents(null);
+         contents = new TextDecoder().decode(bytes);
+      }
+      let lines = contents.split("\n");
+      let kept = lines.filter( (line) => !line.includes(GTK_CSS_MARKER) );
+      let newContents;
+      if (sections.length > 0) {
+         GLib.mkdir_with_parents(GLib.path_get_dirname(cssPath), 0o755);
+         GLib.file_set_contents(cssPath, `/* Generated by Blur Cinnamon (${UUID}). Do not edit, it is rewritten when its options change. */\n\n` + sections.join("\n"));
+         // At the top: CSS ignores an @import that comes after other rules
+         let importLine = `@import url("${Gio.File.new_for_path(cssPath).get_uri()}"); ${GTK_CSS_MARKER}`;
+         newContents = [importLine, ...kept].join("\n");
+      } else {
+         newContents = kept.join("\n");
+      }
+      if (newContents !== contents) {
+         GLib.mkdir_with_parents(gtkCssFile.get_parent().get_path(), 0o755);
+         // replace_contents() follows a symlinked gtk.css (i.e. dotfile managers) rather than replacing the link
+         gtkCssFile.replace_contents(new TextEncoder().encode(newContents), null, false, Gio.FileCreateFlags.NONE, null);
+      }
+   } catch (e) {
+      global.logError(`${UUID}: Unable to update the generated GTK stylesheet: ${e}`);
+   }
+}
+
+function titlebarBlurChanged() {
+   syncGtkCss();
+   updateWindowEffects();
+}
+
 function updateDesktopEffects() {
    if (blurDesktop && settings.enableDesktopEffects) {
       blurDesktop.updateEffects();
@@ -8174,9 +8276,16 @@ function grainChanged() {
 }
 
 function dualKawaseModeChanged() {
-   EffectPool.drainPool(BlurBase.liquidGlassEffectCache);
    blurChanged();
    EffectPool.drainPool(BlurBase.dualKawaseEffectCache);
+   DualKawaseBlur.drainPools();
+   Kawase.drainIdlePools();
+   Utils.scheduleFramebufferGC();
+}
+
+function liquidGlassBlurModeChanged() {
+   EffectPool.drainPool(BlurBase.liquidGlassEffectCache);
+   blurChanged();
    DualKawaseBlur.drainPools();
    Kawase.drainIdlePools();
    Utils.scheduleFramebufferGC();
@@ -8286,6 +8395,8 @@ function enableTooltipsChanged() {
 }
 
 function enableWindowChanged() {
+  // The title bar stylesheet is only generated while window effects are on
+  syncGtkCss();
   cancelWindowEnableIdle();
    if (blurApplications && !settings.enableWindowEffects) {
       blurApplications.destroy();
@@ -8382,6 +8493,8 @@ function enable() {
    if (settings.enableTooltipEffects) {
       blurTooltips = new BlurTooltips();
    }
+   // Make sure the user's gtk.css imports (or doesn't import) the generated GTK3 stylesheet
+   syncGtkCss();
    // Create a Application (Window) Effects class instance, the constructor will set everything up.
    if (settings.enableWindowEffects) {
       cancelWindowEnableIdle();
@@ -8477,6 +8590,12 @@ function disable() {
       blurApplications.destroy();
       blurApplications = null;
    }
+   // When the user disables (or removes) Blur Cinnamon, drop the title bar stylesheet. Not when Cinnamon is restarting
+   // or the session is ending (the extension is still in enabled-extensions then): Cinnamon reads gtk.css when it
+   // starts, before enable() could add the import back.
+   let stillEnabled = global.settings.get_strv("enabled-extensions").some( (entry) => entry === UUID || entry.startsWith(UUID + "!") );
+   if (!stillEnabled)
+      syncGtkCss(true);
 
    if (blurFocusEffect) {
       blurFocusEffect.destroy();
