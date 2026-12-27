@@ -5,6 +5,11 @@ const Signals = imports.signals;
 
 const UUID = "BlurCinnamon@klangman";
 
+// Debugging output, off unless the log() call is uncommented
+function debugMsg(...params) {
+   //log(...params);
+}
+
 // In use for the effects, to prevent boilerplate code
 function setup_params(outer_this, params) {
     // setup each parameter, either with the given or the default value

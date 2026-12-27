@@ -103,6 +103,8 @@ const EffectPool = importLocal("effect_base");
 const Utils = importLocal("utils");
 const Geometry = importLocal("geometry");
 
+const debugMsg = Utils.debugMsg;
+
 const ANIMATION_TIME = 0.25;
 const AUTOHIDE_ANIMATION_TIME = 0.2;  // This is a copy of "Panel.AUTOHIDE_ANIMATION_TIME", we can't legally access it since it's a const and EC6 does not allow it
 
@@ -367,10 +369,6 @@ const PanelMonitor = {
   Windows: 9
 }*/
 
-function debugMsg(...params) {
-   //log(...params);
-}
-
 function printStackTrace(header) {
    log( header );
    var err = new Error();
@@ -612,6 +610,7 @@ let artifactUseDamaged = true;       // Cleared the first time connecting to "da
 let artifactRedrawQueued = false;   // We queued redraws during the frame currently being painted
 let artifactForcedFrame = false;    // The frame currently being painted was caused by our redraws
 let artifactAfterPaintId = 0;
+let artifactMitigationEnabled = false;   // The user's setting, see CloneManager.updateArtifactMitigation()
 
 function artifactAfterPaint() {
    artifactForcedFrame = artifactRedrawQueued;
@@ -809,7 +808,7 @@ function createWindowClone(metaWindow, background, desktopOnly) {
       windowClone.set_source(compositor);
       background._blurCinnamonWinClones.push(windowClone);
       windowClone._metaWindow = metaWindow;
-      if (settings.windowArtifactMitigation && owner) {
+      if (artifactMitigationEnabled && owner) {
          connectArtifactMitigation(background, windowClone, compositor);
       }
       // Follow the window actor's opacity and any Burn-My-Windows effect container (see
@@ -1213,7 +1212,9 @@ const WINDOW_EFFECT_SIGNALS = ["map", "minimize", "unminimize", "destroy"];
 // to the window clones.
 class CloneManager {
 
-   constructor() {
+   // artifactMitigation: bool, see updateArtifactMitigation()
+   constructor(artifactMitigation) {
+      artifactMitigationEnabled = artifactMitigation;
       this._signalManager = new SignalManager.SignalManager(null);
       this._backgrounds = [];
       this._activeWorkspaceIdx = global.workspace_manager.get_active_workspace_index();
@@ -1261,12 +1262,14 @@ class CloneManager {
       }
    }
 
-   updateArtifactMitigation() {
+   // Turn the artifact mitigation for window backgrounds (see redrawCloneAbove()) on or off
+   updateArtifactMitigation(enabled) {
       debugMsg( "Update Artifact Mitigation" );
+      artifactMitigationEnabled = enabled;
       this._backgrounds.forEach( (background) => {
          if (background._blurCinnamonMetaWindowOwner) {
             background._blurCinnamonWinClones.forEach( (windowClone) => {
-               if (settings.windowArtifactMitigation) {
+               if (enabled) {
                   connectArtifactMitigation(background, windowClone, windowClone._metaWindow.get_compositor_private());
                } else {
                   disconnectArtifactMitigation(windowClone);
@@ -2169,7 +2172,7 @@ class BlurBase {
 
    _createDynamicEffect(background, owner=null, desktopOnly=false) {
       if (!cloneManager) {
-         cloneManager = new CloneManager();
+         cloneManager = new CloneManager(settings.windowArtifactMitigation);
       }
       cloneManager.addBackground(background, owner, desktopOnly);
    }
@@ -7917,7 +7920,7 @@ function updateWindowEffects() {
 
 function updateArtifactMitigation() {
    if (cloneManager) {
-      cloneManager.updateArtifactMitigation();
+      cloneManager.updateArtifactMitigation(settings.windowArtifactMitigation);
    }
 }
 
