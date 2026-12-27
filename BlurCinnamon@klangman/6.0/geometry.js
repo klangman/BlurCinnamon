@@ -129,6 +129,10 @@ function _stageTransform(actor) {
 var STAGE_TRANSFORM_SIGNALS = ["notify::position", "notify::scale-x", "notify::scale-y", "notify::translation-x", "notify::translation-y",
                                "notify::pivot-point", "notify::opacity", "notify::visible"];
 
+// The window manager signals, besides "switch-workspace", after which Cinnamon may move a window actor with a
+// transition of x or y (e.g. the "fly" effects). Each is emitted with that actor.
+var WINDOW_EFFECT_SIGNALS = ["map", "minimize", "unminimize", "destroy"];
+
 // A window's frame rect in its actor's coordinates. While the actor doesn't draw the window at its
 // current size it draws the frame where it was, so this returns lastRect (what this returned before)
 // then. The actor can be behind: Muffin freezes it until the client has redrawn for a resize. Its own
