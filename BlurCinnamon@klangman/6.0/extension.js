@@ -1609,10 +1609,7 @@ class CloneManager {
       }
       this._signalManager.disconnect( "notify::mapped", background );
       cancelWindowCloneUpdate(background);
-      if (background._blurCinnamonRecloneId) {
-         Mainloop.source_remove(background._blurCinnamonRecloneId);
-         background._blurCinnamonRecloneId = 0;
-      }
+      this.cancelPendingRefresh(background);
       destroyAllWindowsClones(background);
       delete background._blurCinnamonWinClones;
       if (background._blurCinnamonDeskletClone) {
@@ -1640,6 +1637,31 @@ class CloneManager {
            background,
            background._blurCinnamonDesktopOnly
        );
+   }
+
+   // Like refreshBackground(), but the clones are brought up to date right away rather than on idle.
+   // The same restrictions on the caller apply as for backgroundClipChangedNow().
+   refreshBackgroundNow(background) {
+      if (this._backgrounds.indexOf(background) !== -1)
+         cloneWindowsForBackgroundNow(background, background._blurCinnamonDesktopOnly);
+   }
+
+   // Drop the on idle refresh queued for a background, if there is one. For callers that are about to
+   // map the background, which brings it up to date anyway (see _onBackgroundMapped()).
+   cancelPendingRefresh(background) {
+      if (background._blurCinnamonRecloneId) {
+         Mainloop.source_remove(background._blurCinnamonRecloneId);
+         background._blurCinnamonRecloneId = 0;
+      }
+   }
+
+   // If an on idle refresh is queued for a background, do it right away instead. Does nothing when none
+   // is queued. The same restrictions on the caller apply as for backgroundClipChangedNow().
+   flushPendingRefresh(background) {
+      if (!background._blurCinnamonRecloneId || this._backgrounds.indexOf(background) === -1)
+         return;
+      this.cancelPendingRefresh(background);
+      this.refreshBackgroundNow(background);
    }
 
    isDynamicEffectActive(background) {
@@ -2463,6 +2485,24 @@ class BlurBase {
             cloneManager.destroy();
             cloneManager = null;
          }
+      }
+   }
+
+   _refreshDynamicEffectNow(background) {
+      if (cloneManager) {
+         cloneManager.refreshBackgroundNow(background);
+      }
+   }
+
+   _cancelPendingDynamicRefresh(background) {
+      if (cloneManager) {
+         cloneManager.cancelPendingRefresh(background);
+      }
+   }
+
+   _flushPendingDynamicRefresh(background) {
+      if (cloneManager) {
+         cloneManager.flushPendingRefresh(background);
       }
    }
 
@@ -3302,7 +3342,7 @@ class BlurOSD extends BlurBase {
                if (state.viewport) state.viewport.show();
             }
             if (isDynamicBlurType(state.blurType) && (!wasVisible || clipChanged || needsCloneRefresh))
-               cloneWindowsForBackgroundNow(state.background, state.background._blurCinnamonDesktopOnly);
+               this._refreshDynamicEffectNow(state.background);
             if (!wasVisible)
                this._syncActorStyle(state.actor, true, state.blurType);
          }
@@ -4375,7 +4415,7 @@ class BlurPanels extends BlurBase {
             return;
          this._cubeDesktopOnly.set(background, background._blurCinnamonDesktopOnly);
          background._blurCinnamonDesktopOnly = true;
-         cloneWindowsForBackgroundNow(background, true);
+         this._refreshDynamicEffectNow(background);
       });
    }
 
@@ -4386,7 +4426,7 @@ class BlurPanels extends BlurBase {
          if (!this._isDynamicEffectActive(background) || !background._blurCinnamonWinClones)
             return;
          background._blurCinnamonDesktopOnly = desktopOnly;
-         cloneWindowsForBackgroundNow(background, desktopOnly);
+         this._refreshDynamicEffectNow(background);
       });
       this._cubeDesktopOnly = null;
    }
@@ -4772,10 +4812,8 @@ class BlurPopupMenus extends BlurBase {
                   this._pendingShow = false;
                   this._syncMenuOpacity(menu);
                   const alreadyDynamic = this._isDynamicEffectActive(this._background);
-                  if (!this._background.mapped && alreadyDynamic && this._background._blurCinnamonRecloneId) {
-                     Mainloop.source_remove(this._background._blurCinnamonRecloneId);
-                     this._background._blurCinnamonRecloneId = 0;
-                  }
+                  if (!this._background.mapped && alreadyDynamic)
+                     this._cancelPendingDynamicRefresh(this._background);
                   this._background.show();
                   if (this._viewport) this._viewport.show();
                   debugMsg( "Blurred actor is now visible" );
@@ -4785,12 +4823,7 @@ class BlurPopupMenus extends BlurBase {
                }
 
                // Flush any pending window clone update before this frame paints instead of waiting for an idle.
-               const background = this._background;
-               if (cloneManager && background._blurCinnamonWinClones && background._blurCinnamonRecloneId) {
-                  Mainloop.source_remove(background._blurCinnamonRecloneId);
-                  background._blurCinnamonRecloneId = 0;
-                  cloneManager.backgroundClipChangedNow(background);
-               }
+               this._flushPendingDynamicRefresh(this._background);
                if (!isCurrent()) return;
                global.stage.disconnect(stageId);
                this._reclipStageId = 0;
@@ -5864,10 +5897,8 @@ class BlurNotifications extends BlurBase {
                   if (!this._isHiddenByFullscreen(data)) {
                      this._syncNotificationOpacity();
                      const alreadyDynamic = this._isDynamicEffectActive(this._background);
-                     if (!this._background.mapped && alreadyDynamic && this._background._blurCinnamonRecloneId) {
-                        Mainloop.source_remove(this._background._blurCinnamonRecloneId);
-                        this._background._blurCinnamonRecloneId = 0;
-                     }
+                     if (!this._background.mapped && alreadyDynamic)
+                        this._cancelPendingDynamicRefresh(this._background);
                      this._background.show();
                      if (this._viewport) this._viewport.show();
                      if (isDynamicBlurType(this._blurType) && !alreadyDynamic) {
@@ -5880,12 +5911,7 @@ class BlurNotifications extends BlurBase {
                }
 
                // Flush any pending clone update before this frame paints instead of waiting for an idle.
-               const background = this._background;
-               if (cloneManager && background._blurCinnamonWinClones && background._blurCinnamonRecloneId) {
-                  Mainloop.source_remove(background._blurCinnamonRecloneId);
-                  background._blurCinnamonRecloneId = 0;
-                  cloneManager.backgroundClipChangedNow(background);
-               }
+               this._flushPendingDynamicRefresh(this._background);
                if (!isCurrent()) return;
                global.stage.disconnect(stageId);
                this._reclipStageId = 0;
@@ -6077,10 +6103,8 @@ class BlurNotifications extends BlurBase {
       if (!this._isHiddenByFullscreen(data)) {
          this._syncNotificationOpacity();
          const alreadyDynamic = this._isDynamicEffectActive(this._background);
-         if (!this._background.mapped && alreadyDynamic && this._background._blurCinnamonRecloneId) {
-            Mainloop.source_remove(this._background._blurCinnamonRecloneId);
-            this._background._blurCinnamonRecloneId = 0;
-         }
+         if (!this._background.mapped && alreadyDynamic)
+            this._cancelPendingDynamicRefresh(this._background);
          this._background.show();
          if (this._viewport) this._viewport.show();
          if (isDynamicBlurType(this._blurType) && !alreadyDynamic) {
@@ -6332,7 +6356,7 @@ class BlurTooltips extends BlurBase {
             background.show();
             if (viewport) viewport.show();
             if (isDynamicBlurType(blurType))
-               cloneWindowsForBackgroundNow(background, background._blurCinnamonDesktopOnly);
+               this._refreshDynamicEffectNow(background);
             if (!isCurrent()) return false;
 
             if (!this._tooltipReady) {
