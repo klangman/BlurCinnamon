@@ -301,6 +301,53 @@ def _patch_list_widget():
 _patch_list_widget()
 
 
+# ------------------------------------------------------------------------------------------------
+# "Pick a window" button in the toolbar of the window inclusion list
+#
+# The settings schema can't add buttons to a list's toolbar, so this patches the list widget again.
+# It is kept apart from the colour column block above because that block is shared with RoundedCorners.
+# ------------------------------------------------------------------------------------------------
+
+def _on_pick_button_clicked(button):
+   # The same D-Bus call that xlet-settings makes for a "button" setting. xlet-settings runs as the main
+   # script and sets "proxy" once it's connected. An extension's instance id is the same as its UUID.
+   proxy = getattr(sys.modules["__main__"], "proxy", None)
+   if proxy:
+      proxy.activateCallback("(sss)", "on_window_pick_button_pressed", UUID, UUID)
+
+def _patch_list_pick_button():
+   for module in _loaded_modules("bin.TreeListWidgets", "TreeListWidgets"):
+      List = module.List
+      if getattr(List, "pick_button_patched", False):
+         continue
+
+      def patched_init(self, *args, _original_init=List.__init__, **kwargs):
+         _original_init(self, *args, **kwargs)
+         if getattr(self, "key", None) != "windows-inclusion-list":
+            return
+         add_button = getattr(self, "add_button", None)
+         toolbar = add_button.get_parent() if add_button else None
+         if toolbar is None:
+            print(f"{UUID}: unexpected list toolbar layout, the window picker button is not available")
+            return
+         self.pick_button = Gtk.ToolButton()
+         self.pick_button.set_icon_name("find-location-symbolic")
+         # In this toolbar style only "important" buttons show their label, the stock ones stay icon only
+         self.pick_button.set_label(_("Pick a window to blur…"))
+         self.pick_button.set_is_important(True)
+         toolbar.set_style(Gtk.ToolbarStyle.BOTH_HORIZ)
+         self.pick_button.set_tooltip_text(_("Click this, then click any window to add its application to this list with effects enabled. If the application is already in the list but disabled, it is enabled instead. Press Esc or right-click to cancel."))
+         self.pick_button.connect("clicked", _on_pick_button_clicked)
+         # A small gap (no line) to set it apart from the stock buttons
+         toolbar.insert(Gtk.SeparatorToolItem(draw=False), -1)
+         toolbar.insert(self.pick_button, -1)
+
+      List.__init__ = patched_init
+      List.pick_button_patched = True
+
+_patch_list_pick_button()
+
+
 OPERATIONS = ['<=', '>=', '<', '>', '!=', '=']
 
 OPERATIONS_MAP = {'<': operator.lt, '<=': operator.le, '>': operator.gt, '>=': operator.ge, '!=': operator.ne, '=': operator.eq}

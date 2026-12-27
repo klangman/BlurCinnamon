@@ -2351,6 +2351,7 @@ class BlurBase {
    _releaseLiquidGlassEffect(effect) {
       // Don't let a viewport's glass rect or settle callback follow the effect to its next user
       effect.on_clip_settled = null;
+      effect.open_bottom = false;
       effect.glass_rect = null;
       EffectPool.releaseToPool(BlurBase.liquidGlassEffectCache, effect);
    }
@@ -6936,6 +6937,13 @@ class BlurApplications extends BlurBase {
             // correctly cloned content to sample right up to the visible edge. This is also the rect
             // CloneManager uses to decide which windows to clone (see getBackgroundClip()).
             data.viewport._blurCinnamonSamplingRect = [rect.x, rect.y, rect.width, rect.height];
+
+            // A title bar's glass continues behind the window's contents rather than having a bottom edge of
+            // its own there. A shaded window has no contents below it. This has to be set before the margin
+            // is calculated.
+            let glassEffect = this._getBlurEffect(data.viewport);
+            if (glassEffect instanceof Refraction.RefractionEffect)
+               glassEffect.open_bottom = !!data.titlebarsOnly && !data.metaWindow.is_shaded();
 
             // The monitors the window is drawn on now, which an animation can change
             const stageRect = [ox + sx * rect.x, oy + sy * rect.y, sx * rect.width, sy * rect.height];

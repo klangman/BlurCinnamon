@@ -354,9 +354,11 @@ void blurcinnamon_main() {
 
     // During resize stabilization, bounds holds the union of old/new rects while
     // mask_* holds the instantaneous visible rect so shrinking surfaces clip cleanly
-    // without an extra outer CornerEffect offscreen pass. Defer the early return until
-    // after all fwidth()-based edgeCoverage() calls so 2x2 quad derivatives remain in
-    // uniform control flow on all GPUs.
+    // without an extra outer CornerEffect offscreen pass. It also cuts off the glass
+    // below the visible rect for open_bottom (see refraction.js). Where both have the
+    // same edge the coverages are combined with min(), to not antialias it twice.
+    // Defer the early return until after all fwidth()-based edgeCoverage() calls so
+    // 2x2 quad derivatives remain in uniform control flow on all GPUs.
     float maskOpacity = 1.0;
     if (mask_width > 0.0 && mask_height > 0.0) {
         vec2 maskSize = vec2(mask_width, mask_height);
@@ -398,7 +400,7 @@ void blurcinnamon_main() {
         float circleRadius = shortestSide * 0.5;
         vec2 fromCenter = glassPx - halfSize;
         float circleDistance = length(fromCenter);
-        edgeOpacity = edgeCoverage(circleDistance - circleRadius) * maskOpacity;
+        edgeOpacity = min(edgeCoverage(circleDistance - circleRadius), maskOpacity);
         if (edgeOpacity <= 0.0) {
             cogl_color_out = vec4(0.0);
             return;
@@ -409,7 +411,7 @@ void blurcinnamon_main() {
         refractionBand = max(1.0, bezel * 0.35);
     } else {
         EdgeInfo edge = estimateAnalyticEdge(glassPx, halfSize, roundingRadius);
-        edgeOpacity = edge.alpha * maskOpacity;
+        edgeOpacity = min(edge.alpha, maskOpacity);
         if (edgeOpacity <= 0.0) {
             cogl_color_out = vec4(0.0);
             return;

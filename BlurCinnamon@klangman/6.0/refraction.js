@@ -417,6 +417,8 @@ var RefractionEffect = new GObject.registerClass({
             this._clip_on_screen = false;
             this._clip_origin = null;
             this._glass_rect = null;
+            this._open_bottom = false;
+            this._shader_clip = null;
             this._scaled_uniforms_dirty = false;
             this.on_clip_settled = null;
 
@@ -541,12 +543,14 @@ var RefractionEffect = new GObject.registerClass({
             const eff_h = has_visible_rect ? visible_h : (has_clip ? this._clip_height : 0);
             const shortest = (eff_w > 0 && eff_h > 0) ? Math.min(eff_w, eff_h) : 0;
             const half_short = shortest * 0.5;
+            // The shader's own limits come from the glass it draws, which is twice as tall with open_bottom
+            const glass_half_short = this._open_bottom ? Math.min(eff_w, eff_h * 2) * 0.5 : half_short;
 
             const raw_edge = Math.max(1, (this.edge_size ?? DEFAULT_PARAMS.edge_size) * scale_factor);
             const bezel = shortest > 0 ? Math.max(1, Math.min(raw_edge, half_short)) : raw_edge;
             let rim_band = Math.max(1, bezel * 0.35 * Math.max(1, this.rim_width));
             if (shortest > 0)
-                rim_band = Math.min(rim_band, half_short);
+                rim_band = Math.min(rim_band, glass_half_short);
             const raw_reach = Math.max(0, this.reach ?? 0) * scale_factor;
             const lens_band = Math.max(rim_band, shortest > 0 ? Math.min(raw_reach, half_short) : raw_reach);
 
@@ -1058,14 +1062,26 @@ var RefractionEffect = new GObject.registerClass({
             }
             let shader_clip = this._stabilized_clip(previous_on_screen && this._clip_on_screen ? previous_clip : null);
 
+            this._shader_clip = shader_clip;
+            this._write_clip_uniforms();
+            this._mark_scaled_uniforms_dirty(false);
+        }
+
+        _write_clip_uniforms() {
+            const shader_clip = this._shader_clip;
+            const has_bounds = shader_clip[2] >= 0 && shader_clip[3] >= 0;
+            // With open_bottom the glass continues below the visible rect by its own height. No part of the
+            // edge effects reaches further in than half of the glass, so none of its bottom edge shows.
+            const open_bottom = this._open_bottom && has_bounds;
+
             // Match corner.js's set_viewport_clip(): Muffin pads the offscreen FBO by 2 px before
             // the actor origin and 1 px after the far edge (width + 3, height + 3), so an actor-local
             // visible rect [x0, y0, w, h] lies at [x0 + 2, y0 + 2, w, h] in FBO pixel coordinates.
-            if (shader_clip[2] >= 0 && shader_clip[3] >= 0) {
+            if (has_bounds) {
                 this._set_uniform('clip_x0', shader_clip[0] + 2.0);
                 this._set_uniform('clip_y0', shader_clip[1] + 2.0);
                 this._set_uniform('clip_width', shader_clip[2]);
-                this._set_uniform('clip_height', shader_clip[3]);
+                this._set_uniform('clip_height', open_bottom ? shader_clip[3] * 2 : shader_clip[3]);
             } else {
                 this._set_uniform('clip_x0', shader_clip[0]);
                 this._set_uniform('clip_y0', shader_clip[1]);
@@ -1074,12 +1090,13 @@ var RefractionEffect = new GObject.registerClass({
             }
 
             // While stabilizing a resize, pass the instantaneous visible rect so the shader clips
-            // shrinking surfaces directly without an extra outer CornerEffect offscreen pass.
+            // shrinking surfaces directly without an extra outer CornerEffect offscreen pass. With open_bottom
+            // it always does, to cut off the part of the glass below the visible rect.
             const stabilizing = (this._stabilize_clip_x || this._stabilize_clip_y) &&
                 this._clip_width >= 0 && this._clip_height >= 0 &&
                 (shader_clip[0] !== this._clip_x0 || shader_clip[1] !== this._clip_y0 ||
                  shader_clip[2] !== this._clip_width || shader_clip[3] !== this._clip_height);
-            if (stabilizing) {
+            if (stabilizing || open_bottom) {
                 this._set_uniform('mask_x0', this._clip_x0 + 2.0);
                 this._set_uniform('mask_y0', this._clip_y0 + 2.0);
                 this._set_uniform('mask_width', this._clip_width);
@@ -1090,7 +1107,21 @@ var RefractionEffect = new GObject.registerClass({
                 this._set_uniform('mask_width', -1.0);
                 this._set_uniform('mask_height', -1.0);
             }
-            this._mark_scaled_uniforms_dirty(false);
+        }
+
+        // True when the visible rect is only the top part of the glass, so that it has no bottom edge (no rim
+        // lighting or refraction there). Used for a title bar, where the window's contents start below it.
+        get open_bottom() {
+            return this._open_bottom;
+        }
+
+        set open_bottom(value) {
+            const open_bottom = Boolean(value);
+            if (this._open_bottom !== open_bottom) {
+                this._open_bottom = open_bottom;
+                if (this._shader_clip)
+                    this._write_clip_uniforms();
+            }
         }
 
         // Optional bounds for the glass shape (edges, rim, corners), in actor-local pixels, used instead
