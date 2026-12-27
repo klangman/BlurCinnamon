@@ -1818,6 +1818,11 @@
     "is-wayland": {
        "type": "generic",
        "default": false
+    },
+
+    "dynamic-blur-source": {
+       "type": "generic",
+       "default": "clone"
     }
 
 }

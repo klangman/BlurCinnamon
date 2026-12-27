@@ -252,7 +252,7 @@ let blurOSD;
 let blurFocusEffect;
 let metaData;
 
-let cloneManager;
+let dynamicManager = null;   // What builds the Dynamic blurs, see createDynamicManager()
 let wallpaperTracker = null;
 let screenSizeTracker = null;
 
@@ -280,6 +280,22 @@ const BlurType = {
    DynamicDK: 8,      // Dynamic blur using Dual-Kawase
    LiquidGlass: 9,    // Liquid Glass (refraction) effect
    DynamicLG: 10,     // Dynamic blur using Liquid Glass
+}
+
+// Where a Dynamic blur gets what is behind it from (the "dynamic-blur-source" setting)
+const DynamicBlurSource = {
+   Clone: "clone",   // Clones of the windows below it, see CloneManager.js
+   Copy: "copy",     // A copy of what is already drawn there. Not implemented yet, so it uses Clone
+}
+
+// Create the manager for the dynamic blur source in use. The managers all have the methods that CloneManager has.
+function createDynamicManager() {
+   switch (settings.dynamicBlurSource) {
+      case DynamicBlurSource.Copy:
+      case DynamicBlurSource.Clone:
+      default:
+         return new CloneManager.CloneManager(settings.windowArtifactMitigation);
+   }
 }
 
 // True for any of the "Dynamic" blur types
@@ -691,8 +707,8 @@ class WallpaperTracker {
          this._windows.forEach( (metaWindow) => this._addClone(background, metaWindow) );
       }
       // If this background was already dynamic, drop CloneManager's own csd-background clone
-      if (cloneManager)
-         cloneManager.dropWallpaperClones(background);
+      if (dynamicManager)
+         dynamicManager.dropWallpaperClones(background);
       debugMsg( `Added wallpaper clone(s) to background "${background._blurCinnamonName}", ${this._backgrounds.length} wallpaper backgrounds` );
    }
 
@@ -770,8 +786,8 @@ class WallpaperTracker {
       if (loopBackgrounds) {
          Utils.logCloneLoop(background, metaWindow, loopBackgrounds);
          // Let the backgrounds on the loop rebuild their clones from the current stacking order
-         if (cloneManager)
-            [...loopBackgrounds, background].forEach( (bg) => cloneManager.refreshBackground(bg) );
+         if (dynamicManager)
+            [...loopBackgrounds, background].forEach( (bg) => dynamicManager.refreshBackground(bg) );
          return;
       }
       let rect = metaWindow.get_buffer_rect();
@@ -1082,56 +1098,56 @@ class BlurBase {
    }
 
    _isDynamicEffectActive(background) {
-      if (cloneManager) {
-         return cloneManager.isDynamicEffectActive(background);
+      if (dynamicManager) {
+         return dynamicManager.isDynamicEffectActive(background);
       }
       return false;
    }
 
    _createDynamicEffect(background, owner=null, desktopOnly=false) {
-      if (!cloneManager) {
-         cloneManager = new CloneManager.CloneManager(settings.windowArtifactMitigation);
+      if (!dynamicManager) {
+         dynamicManager = createDynamicManager();
       }
-      cloneManager.addBackground(background, owner, desktopOnly);
+      dynamicManager.addBackground(background, owner, desktopOnly);
    }
 
    _destroyDynamicEffect(background) {
-      if (cloneManager) {
-         cloneManager.removeBackground(background);
-         if (cloneManager.getBackgroundCount() === 0) {
-            cloneManager.destroy();
-            cloneManager = null;
+      if (dynamicManager) {
+         dynamicManager.removeBackground(background);
+         if (dynamicManager.getBackgroundCount() === 0) {
+            dynamicManager.destroy();
+            dynamicManager = null;
          }
       }
    }
 
    _refreshDynamicEffectNow(background) {
-      if (cloneManager) {
-         cloneManager.refreshBackgroundNow(background);
+      if (dynamicManager) {
+         dynamicManager.refreshBackgroundNow(background);
       }
    }
 
    _cancelPendingDynamicRefresh(background) {
-      if (cloneManager) {
-         cloneManager.cancelPendingRefresh(background);
+      if (dynamicManager) {
+         dynamicManager.cancelPendingRefresh(background);
       }
    }
 
    _flushPendingDynamicRefresh(background) {
-      if (cloneManager) {
-         cloneManager.flushPendingRefresh(background);
+      if (dynamicManager) {
+         dynamicManager.flushPendingRefresh(background);
       }
    }
 
    _raiseDeskletDynamicBackground(background) {
-      if (cloneManager) {
-         cloneManager.raiseDeskletBackground(background);
+      if (dynamicManager) {
+         dynamicManager.raiseDeskletBackground(background);
       }
    }
 
    _lowerDeskletDynamicBackground(background) {
-      if (cloneManager) {
-         cloneManager.lowerDeskletBackground(background);
+      if (dynamicManager) {
+         dynamicManager.lowerDeskletBackground(background);
       }
    }
 
@@ -1577,7 +1593,7 @@ class BlurBase {
 
       width = Math.max(0, width);
       height = Math.max(0, height);
-      const previousCloneClip = cloneManager && background._blurCinnamonWinClones ? Geometry.getBackgroundClip(background) : null;
+      const previousDynamicClip = this._isDynamicEffectActive(background) ? Geometry.getBackgroundClip(background) : null;
       if (viewport) {
          // Remember the visible rect so the margin can be re-derived if the blur radius/type changes
          viewport._blurCinnamonVisibleRect = [x, y, width, height];
@@ -1608,12 +1624,12 @@ class BlurBase {
             backgroundCornerEffect.clip = [x+2, y+2, Math.max(0, width-3), Math.max(0, height-3)];
          }
       }
-      if (cloneManager && background._blurCinnamonWinClones) {
+      if (previousDynamicClip) {
          // Window selection depends on the effective sampling rect, including the blur margin.
          // Geometry and masks still update above even when the required window region is unchanged.
-         const cloneClip = Geometry.getBackgroundClip(background);
-         if (!previousCloneClip || cloneClip.some((value, index) => value !== previousCloneClip[index]))
-            cloneManager.backgroundClipChanged(background);
+         const dynamicClip = Geometry.getBackgroundClip(background);
+         if (dynamicClip.some((value, index) => value !== previousDynamicClip[index]))
+            dynamicManager.backgroundClipChanged(background);
       }
       queueLayoutCheck();
    }
@@ -1651,6 +1667,7 @@ class BlurBase {
    // (exactly what a subclass's own `super.destroy(background)` does) rather than through `this`.
    _destroyBackgroundAndViewport(background, parent=null) {
       let viewport = background._blurCinnamonViewport;
+      this._destroyDynamicEffect(background);   // Does nothing when the caller already did
       BlurBase.prototype.destroy.call(this, background);
       if (viewport) {
          let viewportParent = parent || viewport.get_parent();
@@ -3041,7 +3058,7 @@ class BlurPanels extends BlurBase {
       if (!this._cubeDesktopOnly) return;
       this._cubeDesktopOnly.forEach( (desktopOnly, background) => {
          // Skip backgrounds that were destroyed or lost their Dynamic effect in the meantime
-         if (!this._isDynamicEffectActive(background) || !background._blurCinnamonWinClones)
+         if (!this._isDynamicEffectActive(background))
             return;
          background._blurCinnamonDesktopOnly = desktopOnly;
          this._refreshDynamicEffectNow(background);
@@ -5640,8 +5657,8 @@ class BlurApplications extends BlurBase {
                data.background.set_clip( x, y, width, height );
             }
          }
-         if (cloneManager)
-            fromLater ? cloneManager.backgroundClipChangedNow(data.background) : cloneManager.backgroundClipChanged(data.background);
+         if (dynamicManager)
+            fromLater ? dynamicManager.backgroundClipChangedNow(data.background) : dynamicManager.backgroundClipChanged(data.background);
       }
    }
 
@@ -5990,8 +6007,8 @@ class BlurApplications extends BlurBase {
                log( `setClip using background: ${result.x}, ${result.y}, ${result.width}, ${result.height}` );
                data.background.set_clip( result.x, result.y, result.width, result.height );
             }
-            if (cloneManager)
-               cloneManager.backgroundClipChanged(data.background);
+            if (dynamicManager)
+               dynamicManager.backgroundClipChanged(data.background);
          }
          /*
          let command = `xprop -id ${xid} _PLANK_BACKGROUND_BLUR_REGION`;
@@ -6028,8 +6045,8 @@ class BlurApplications extends BlurBase {
                         log( `setClip using background: ${x}, ${y}, ${width}, ${height}` );
                         data.background.set_clip( x, y, width, height );
                      }
-                     if (cloneManager)
-                        cloneManager.backgroundClipChanged(data.background);
+                     if (dynamicManager)
+                        dynamicManager.backgroundClipChanged(data.background);
                   }
                }
             }
@@ -6739,6 +6756,7 @@ class BlurSettings {
       this.bind('enable-desklets-unique-settings', 'enableDeskletsUniqueSettings', updateDeskletEffects);
 
       this.bind('windows-inclusion-list', 'windowInclusionList', updateWindowEffects);
+      this.bind('dynamic-blur-source', 'dynamicBlurSource', dynamicBlurSourceChanged);
       this.bind('windows-atrifact-mitigation', 'windowArtifactMitigation', updateArtifactMitigation);
       this.bind('windows-titlebar-blur', `windowsTitlebarBlur`, titlebarBlurChanged);
       this.bind('windows-rounded-corners-sync', 'windowsRoundedCornersSync', updateWindowEffects);
@@ -6837,9 +6855,35 @@ function updateWindowEffects() {
    }
 }
 
+// The backgrounds are made for the dynamic blur source in use, so recreate every component that can have a
+// Dynamic one. All of them are destroyed first, since the manager is only replaced once it has no backgrounds left.
+function dynamicBlurSourceChanged() {
+   const components = [
+      [BlurOSD,             blurOSD,             (value) => { blurOSD = value; }],
+      [BlurClassicSwitcher, blurClassicSwitcher, (value) => { blurClassicSwitcher = value; }],
+      [BlurPanels,          blurPanels,          (value) => { blurPanels = value; }],
+      [BlurPopupMenus,      blurPopupMenus,      (value) => { blurPopupMenus = value; }],
+      [BlurNotifications,   blurNotifications,   (value) => { blurNotifications = value; }],
+      [BlurTooltips,        blurTooltips,        (value) => { blurTooltips = value; }],
+      [BlurApplications,    blurApplications,    (value) => { blurApplications = value; }],
+      [BlurDesklets,        blurDesklets,        (value) => { blurDesklets = value; }]
+   ].filter( ([, instance]) => instance );
+
+   components.forEach( ([, instance, set]) => {
+      instance.destroy();
+      set(null);
+   });
+   if (dynamicManager) {
+      log( `BlurCinnamon: ${dynamicManager.getBackgroundCount()} dynamic background(s) left after destroying all components` );
+      dynamicManager.destroy();
+      dynamicManager = null;
+   }
+   components.forEach( ([Component, , set]) => set(new Component()) );
+}
+
 function updateArtifactMitigation() {
-   if (cloneManager) {
-      cloneManager.updateArtifactMitigation(settings.windowArtifactMitigation);
+   if (dynamicManager) {
+      dynamicManager.updateArtifactMitigation(settings.windowArtifactMitigation);
    }
 }
 
