@@ -1,5 +1,6 @@
 const GLib = imports.gi.GLib;
 const Cogl = imports.gi.Cogl;
+const Signals = imports.signals;
 
 const UUID = "BlurCinnamon@klangman";
 
@@ -128,4 +129,50 @@ function extendOffscreenViewport(paintContext, actor = null) {
             logError(e, "BlurCinnamon: couldn't extend the offscreen viewport");
         }
     }
+}
+
+// Shared notifier between this extension and the "Rounded Corners" extension, published as
+// global.roundedCornersNotifier. Whichever extension loads first creates it, and neither ever removes
+// it, so either can connect to it at any time, whatever the load order. Each extension disconnects only
+// its own handlers. Rounded Corners emits:
+//   "enabled"                     it started; metaWindow._roundedCornersRadius is now set on every window it rounds
+//   "radius-changed" (metaWindow) that window's _roundedCornersRadius ([top, bottom] in logical pixels,
+//                                 null where Rounded Corners isn't rounding those corners) was set, changed
+//                                 or cleared (undefined)
+//   "disabled"                    it stopped; no window has _roundedCornersRadius any more
+// and keeps notifier.enabled true while it's running.
+function getRoundedCornersNotifier() {
+   let notifier = global.roundedCornersNotifier;
+   if (!notifier || typeof notifier.connect !== "function" || typeof notifier.emit !== "function") {
+      notifier = { enabled: false };
+      Signals.addSignalMethods(notifier);
+      global.roundedCornersNotifier = notifier;
+   }
+   return notifier;
+}
+
+// Shared notifier between this extension and the "Desktop Cube Reloaded" extension, published as
+// global.desktopCubeNotifier. Whichever extension loads first creates it, and neither ever removes
+// it, so either can use it at any time, whatever the load order. Each extension only clears or
+// disconnects what it added itself.
+//   notifier.active               true while the cube is shown. The window group (and with it the
+//                                 desklet container and our desklet backgrounds) is hidden and only
+//                                 drawn through the cube's clones.
+//   notifier.deskletBlurProvider  set by BlurDesklets while desklets are blurred (see
+//                                 BlurDesklets.createDeskletBlur()); the cube calls it for each
+//                                 desklet on each cube face.
+//   notifier.panelBlurProvider    set by BlurPanels while panels are blurred (see
+//                                 BlurPanels.createPanelBlur()); the cube calls it for each panel
+//                                 on each cube face, when it draws the panels on the faces.
+// Desktop Cube emits "cube-starting" and "cube-finished" around the time it is shown. While it is
+// shown, BlurPanels limits Dynamic panel blurs to the desktop window (see
+// BlurPanels._onCubeStarting()).
+function getCubeNotifier() {
+   let notifier = global.desktopCubeNotifier;
+   if (!notifier || typeof notifier.connect !== "function" || typeof notifier.emit !== "function") {
+      notifier = { active: false, deskletBlurProvider: null, panelBlurProvider: null };
+      Signals.addSignalMethods(notifier);
+      global.desktopCubeNotifier = notifier;
+   }
+   return notifier;
 }

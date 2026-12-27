@@ -33,7 +33,6 @@ const Panel           = imports.ui.panel;
 const Main            = imports.ui.main;
 const Meta            = imports.gi.Meta;
 const Mainloop        = imports.mainloop;
-const Signals         = imports.signals;
 const AppletManager   = imports.ui.appletManager;
 const Lang            = imports.lang;
 const UPowerGlib      = imports.gi.UPowerGlib;
@@ -73,12 +72,6 @@ function isDefaultWindowSettings(element) {
 // created without one) use the column's default from settings-schema.json, which the settings dialog shows too.
 const DEFAULT_TABLE_GRAIN = 2;
 
-// For Plank support (reading X11 property)
-imports.gi.versions.Gdk = '3.0';
-imports.gi.versions.GdkX11 = '3.0';
-const Gdk = imports.gi.Gdk;
-const GdkX11 = imports.gi.GdkX11;
-
 try {
    var WorkspaceOsd    = imports.ui.workspaceOsd;
    var usesWorkspaceOsd = true;
@@ -108,6 +101,7 @@ const Refraction = importLocal("refraction");
 const CornerEffect = importLocal("corner");
 const EffectPool = importLocal("effect_base");
 const Utils = importLocal("utils");
+const Geometry = importLocal("geometry");
 
 const ANIMATION_TIME = 0.25;
 const AUTOHIDE_ANIMATION_TIME = 0.2;  // This is a copy of "Panel.AUTOHIDE_ANIMATION_TIME", we can't legally access it since it's a const and EC6 does not allow it
@@ -142,7 +136,6 @@ function dualKawaseKind(hasViewport = false) {
 
 const BLUR_EFFECT_NAME = "blur";
 const DESAT_EFFECT_NAME = "desat";
-const CORNER_EFFECT_NAME = "corner";
 const NOCULL_EFFECT_NAME = "blurcinnamon-nocull";
 // Popup menu accent actors that are only accented when the theme itself paints a background on them
 const THEME_CHECKED_ACCENT_CLASSES = ["menu-favorites-box", "appmenu-sidebar"];
@@ -555,15 +548,6 @@ function panelHasOpenMenus() {
    return global.menuStackLength > 0;
 }
 
-function rectOverlap(aX, aY, aX2, aY2, bX, bY, bX2, bY2) {
-   if (aX < bX2 && aX2 > bX && // X-axis overlap
-       aY < bY2 && aY2 > bY)   // Y-axis overlap
-   {
-      return true;
-   }
-   return false;
-}
-
 // Is metaWindow minimized with its actor still shown, as it is until the minimize animation ends.
 // Muffin leaves that actor where it was among the window actors until then (see
 // meta_compositor_sync_stack()), while the stacking order can already have the window that got the
@@ -600,7 +584,7 @@ function getViewportMargin(viewport, rect, stageRect = rect) {
       const [x, y, w, h] = stageRect;
       let scale = 1;
       for (const monitor of Main.layoutManager.monitors) {
-         if (rectOverlap(x, y, x + w, y + h, monitor.x, monitor.y,
+         if (Geometry.rectOverlap(x, y, x + w, y + h, monitor.x, monitor.y,
              monitor.x + monitor.width, monitor.y + monitor.height)) {
             scale = Math.max(scale, global.display.get_monitor_scale?.(monitor.index) || 1);
          }
@@ -612,76 +596,6 @@ function getViewportMargin(viewport, rect, stageRect = rect) {
       reach = effect.sample_reach;
    }
    return reach ? Math.ceil(reach) + VIEWPORT_EDGE_PAD : 0;
-}
-
-// The area a blur over the given visible rect may sample, as [x, y, width, height]: the box around the monitors
-// the rect is on, or the whole stage when it is on none of them. The wallpaper is a single stage-sized image,
-// so a blur that samples past the edge of its monitor picks up the wallpaper of the monitor next to it. For a
-// rect on two monitors that don't line up, the box also takes in some of the stage that neither shows. Less
-// than half a pixel on a monitor doesn't count: the rect of a window that is being animated isn't exact.
-function getSamplingBounds(x, y, width, height) {
-   let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
-   for (let monitor of Main.layoutManager.monitors) {
-      let monitorX2 = monitor.x + monitor.width;
-      let monitorY2 = monitor.y + monitor.height;
-      if (rectOverlap(x + 0.5, y + 0.5, x + width - 0.5, y + height - 0.5, monitor.x, monitor.y, monitorX2, monitorY2)) {
-         x1 = Math.min(x1, monitor.x);
-         y1 = Math.min(y1, monitor.y);
-         x2 = Math.max(x2, monitorX2);
-         y2 = Math.max(y2, monitorY2);
-      }
-   }
-   if (x1 === Infinity)
-      return [0, 0, global.stage.width, global.stage.height];
-   return [x1, y1, x2 - x1, y2 - y1];
-}
-
-// The visible rect grown by margin on every side, then cut to the box around its monitors, as [x, y, width, height].
-// Nothing outside the stage is ever cloned, so any part of the viewport out there would be transparent.
-// The blur would then mix that transparency into the pixels near the screen edge, and every inner pass
-// of the effect chain (blur passes, desaturate) stores partial alpha as a*a (see SNIPPET_CODE in
-// effect_base.js), compounding pass after pass. The final pass then lets the unblurred scene behind show
-// through over the blurred colour: a bright, glowing band along the screen edge wherever a window hangs
-// off the screen (worst with Dual Kawase, which has the most passes). Cut to its monitors (see
-// getSamplingBounds()), the FBO holds only real, opaque content, and the shaders' own edge clamp applies at
-// their edges, including an edge shared with another monitor, so the blur doesn't take in that monitor's
-// wallpaper. The corner effect's clip stays the full visible rect, so off-screen corners stay off screen.
-// bounds is the rect to cut to, in the coordinates of x and y: the rect's sampling bounds, unless those
-// aren't stage coordinates.
-function getExpandedRect(x, y, width, height, margin, bounds = getSamplingBounds(x, y, width, height)) {
-   if (![x, y, width, height, margin, ...bounds].every(Number.isFinite) || width <= 0 || height <= 0)
-      return [0, 0, 0, 0];
-
-   margin = Math.max(0, margin);
-   let x1 = Math.max(Math.ceil(bounds[0]), Math.floor(x - margin));
-   let y1 = Math.max(Math.ceil(bounds[1]), Math.floor(y - margin));
-   let x2 = Math.min(Math.floor(bounds[0] + bounds[2]), Math.ceil(x + width + margin));
-   let y2 = Math.min(Math.floor(bounds[1] + bounds[3]), Math.ceil(y + height + margin));
-
-   // Entirely off the stage: nothing to show
-   if (x2 <= x1 || y2 <= y1)
-      return [0, 0, 0, 0];
-
-   return [x1, y1, x2 - x1, y2 - y1];
-}
-
-function getBackgroundClip(background) {
-   // When a background has been wrapped in a "viewport" actor (see
-   // BlurBase._createBackgroundAndEffects's useViewport), the corner/blur/desaturate effects live on
-   // the viewport instead, and background itself carries a plain Clutter clip matching the viewport's
-   // *expanded* rect (the visible rect plus the blur's sampling margin - see _applyBackgroundClip()).
-   // That expanded rect is what CloneManager must use to decide which windows need cloning, since the
-   // blur samples the whole margin, not just the visible rect.
-   if (background._blurCinnamonViewport)
-      return background.get_clip();
-   let effect = background.get_effect(CORNER_EFFECT_NAME);
-   let clip;
-   if (effect) {
-      clip = effect.clip;
-   } else {
-      clip = background.get_clip();
-   }
-   return clip;
 }
 
 // Hack: To fix artifacts after a lower z-order clone is updated, redraw the clone that is one higher in the z-order (the window directly above).
@@ -745,7 +659,7 @@ function redrawCloneAbove(background, actor) {
       // there's no shared seam between them for a stale-pixel gap to appear in.
       let a = actor._metaWindow.get_buffer_rect();
       let b = next._metaWindow.get_buffer_rect();
-      if (rectOverlap(a.x, a.y, a.x + a.width, a.y + a.height, b.x, b.y, b.x + b.width, b.y + b.height)) {
+      if (Geometry.rectOverlap(a.x, a.y, a.x + a.width, a.y + a.height, b.x, b.y, b.x + b.width, b.y + b.height)) {
          //log( `[artifact] ${actor._metaWindow.get_title()} updated, queuing redraw for ${next._metaWindow.get_title()}` );
          if (nextDrawn) {
             next.queue_redraw();
@@ -814,7 +728,7 @@ function getWindowCloneRect(metaWindow, background) {
       // The other backgrounds (panels, menus, ...) place their clones as they always did.
       let actor = metaWindow.get_compositor_private();
       if (background._blurCinnamonMetaWindowOwner && actor && actor.scale_x === 1 && actor.scale_y === 1) {
-         let [x, y] = _stagePosition(actor);
+         let [x, y] = Geometry._stagePosition(actor);
          return { x: x, y: y, width: rect.width, height: rect.height };
       }
       return rect;
@@ -961,146 +875,10 @@ function createWindowClone(metaWindow, background, desktopOnly) {
 //     shader paints its FBO with the current modelview, so it renders correctly through clones.
 // ---------------------------------------------------------------------------------------------
 
-// Stage position of an actor, from the x/y properties of it and its ancestors, ignoring any
-// scale/pivot. BMW containers are never scaled or rotated, and x/y (unlike the allocation) are up
-// to date as soon as BMW moves them from its timeline, so the clone never lags a frame behind.
-// Also used, through _stageTransform(), to position a window's blur inside its compositor actor.
-function _stagePosition(actor) {
-   let x = 0, y = 0;
-   for (let a = actor ; a && a !== global.stage ; a = a.get_parent()) {
-      x += a.x;
-      y += a.y;
-   }
-   return [x, y];
-}
-
-// Keep a blur's clip in step with actor's geometry by calling fn() before the next stage relayout.
-// notify::allocation is emitted inside the relayout, and repositioning/resizing our background, viewport
-// or clones there leaves them (and their ancestors) needing an allocation when the stage updates its
-// views right after ("Can't update stage views actor ... because it needs an allocation"). Clutter emits
-// notify::position/notify::size when the actor's fixed position/size is set (i.e. a panel's auto-hide
-// slide, a menu being placed), before the relayout, so for those the deferred call still lands in the
-// frame that draws the change; only layout-driven size changes are picked up a frame later. Calls are
-// coalesced to one per frame, and dropped once signalManager no longer has these handlers connected.
-// True when the panel is hidden because its monitor has a fullscreen window. Cinnamon still shows panels over a
-// fullscreen window in some cases (e.g. while the menu or Alt-Tab is open on that monitor, or a raised panel on 6.8+).
-// Its Chrome tracks that with skip_paint on Main.uiGroup rather than the actor's visibility, so follow that.
-function panelHiddenByFullscreen(panel) {
-   if (!global.display.get_monitor_in_fullscreen(panel.monitorIndex))
-      return false;
-   if (typeof Main.uiGroup.get_skip_paint === "function")
-      return Main.uiGroup.get_skip_paint(panel.actor);
-   return true;
-}
-
-// The panel's visible rect in its parent's coordinates, as [x, y, width, height]. Read from the allocation box,
-// not x/y/get_width()/get_height(): while a relayout is pending those return the fixed position/size the panel
-// code set, which still includes CSS margins (e.g. "margin-left: 100px" to shrink the panel), so the blur would
-// extend past the panel's ends. A relayout that leaves the allocation unchanged emits no notify::allocation,
-// so that wrong clip would stick until something else re-clipped. The allocation box is the last real layout:
-// if the pending relayout changes it, notify::allocation follows and re-clips (see connectDeferredClip()).
-// get_allocation_box() is untransformed, which matches the old x/y/width/height semantics (Centered Cinnamon
-// Dock's scale-to-zero is handled by _syncPanelOpacity(), not the clip). get_width()/get_height() in the
-// fallback: Cinnamon 6.8's Panel overrides the height property (deprecated, and it returns the applet zone size).
-function getPanelRect(actor) {
-   if (actor.has_allocation() || actor.get_allocation_box().get_width() > 0) {
-      let box = actor.get_allocation_box();
-      return [box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1];
-   }
-   // Never allocated yet: take the requested geometry minus the theme margins; notify::allocation corrects it
-   let left = actor.margin_left || 0, right = actor.margin_right || 0;
-   let top = actor.margin_top || 0, bottom = actor.margin_bottom || 0;
-   return [actor.x + left, actor.y + top, actor.get_width() - (left + right), actor.get_height() - (top + bottom)];
-}
-
-function connectDeferredClip(signalManager, actor, fn) {
-   let laterId = 0;
-   const queue = () => {
-      if (laterId)
-         return;
-      laterId = Meta.later_add(Meta.LaterType.BEFORE_REDRAW, () => {
-         laterId = 0;
-         if (signalManager.isConnected("notify::allocation", actor, queue))
-            fn();
-         return false;
-      });
-   };
-   signalManager.connect(actor, "notify::allocation", queue);
-   signalManager.connect(actor, "notify::position", queue);
-   signalManager.connect(actor, "notify::size", queue);
-}
-
-// Where a window actor draws its contents, as [ox, oy, sx, sy]: a point (x, y) in the actor's
-// coordinates lands on the stage at (ox + sx*x, oy + sy*y). On top of _stagePosition() this follows
-// what Cinnamon's window animations change: the actor's scale around its pivot point (open, close,
-// minimize) and its translation (animated size change). Like _stagePosition() it reads properties,
-// which are current as soon as a transition advances, while the allocation only catches up at the
-// next layout. Rotation is not followed.
-//
-// An actor with an opacity of 0 isn't drawn itself. What can still show it is a clone, which draws its
-// source without the source's transform: BMW animates a clone of the window that way, placed at
-// the actor's position, while the actor keeps the scale Cinnamon's own animation started with.
-// So only the position counts then.
-function _stageTransform(actor) {
-   let [ox, oy] = _stagePosition(actor);
-   if (actor.opacity === 0)
-      return [ox, oy, 1, 1];
-   let sx = actor.scale_x, sy = actor.scale_y;
-   let pivot = actor.pivot_point;
-   ox += actor.translation_x + pivot.x * actor.width * (1 - sx);
-   oy += actor.translation_y + pivot.y * actor.height * (1 - sy);
-   return [ox, oy, sx, sy];
-}
-
-// What changes _stageTransform() without changing the actor's allocation. A hidden actor isn't
-// allocated, and one that is moved and hidden before the next layout doesn't notify its new position,
-// hence notify::visible.
-const STAGE_TRANSFORM_SIGNALS = ["notify::position", "notify::scale-x", "notify::scale-y", "notify::translation-x", "notify::translation-y",
-                                 "notify::pivot-point", "notify::opacity", "notify::visible"];
-
-// A window's frame rect in its actor's coordinates. While the actor doesn't draw the window at its
-// current size it draws the frame where it was, so this returns lastRect (what this returned before)
-// then. The actor can be behind: Muffin freezes it until the client has redrawn for a resize. Its own
-// size doesn't always tell: while an open or minimize animation runs Muffin leaves it at the size it
-// had, and only the texture it draws gets the window's new size (and emits "size-changed"). Nor does
-// the texture's size alone, which Muffin divides by the scale of a Wayland buffer. So either one will
-// do. And a closing window is no longer managed: it has lost its decorations, and Muffin has given a
-// maximized one its unmaximized frame rect back, while the actor draws the window as it was until the
-// close animation ends.
-function _frameInActorCoordinates(metaWindow, actor, lastRect) {
-   let frameRect = metaWindow.get_frame_rect();
-   let bufferRect = metaWindow.get_buffer_rect();
-   if (lastRect) {
-      let texture = actor.get_texture();
-      let [hasSize, width, height] = texture ? texture.get_preferred_size() : [false];
-      let drawsCurrentSize = (actor.width === bufferRect.width && actor.height === bufferRect.height) ||
-                             (hasSize && width === bufferRect.width && height === bufferRect.height);
-      if (metaWindow.get_compositor_private() !== actor || !drawsCurrentSize)
-         return lastRect;
-   }
-   return { x: frameRect.x - bufferRect.x, y: frameRect.y - bufferRect.y, width: frameRect.width, height: frameRect.height };
-}
-
-// A stage rect in a window actor's coordinates (see _stageTransform()), as [x, y, width, height], for
-// getExpandedRect() to cut a viewport inside that actor to. Muffin leaves part of an effect's texture
-// undrawn when the texture is larger than the stage (see Utils.extendOffscreenViewport()), which a
-// viewport inside a scaled-down actor could be. So the rect is never larger than the stage itself: it
-// is then the part of the given rect around (centerX, centerY).
-function _stageRectInActorCoordinates([ox, oy, sx, sy], [stageX, stageY, stageWidth, stageHeight], centerX, centerY) {
-   let limit = (start, size, maxSize, center) => {
-      if (size <= maxSize)
-         return [start, size];
-      return [Math.min(Math.max(center - maxSize / 2, start), start + size - maxSize), maxSize];
-   };
-   let [x, width] = limit((stageX - ox) / sx, stageWidth / sx, global.stage.width, centerX);
-   let [y, height] = limit((stageY - oy) / sy, stageHeight / sy, global.stage.height, centerY);
-   return [x, y, width, height];
-}
-
 function _positionEffectClone(windowClone) {
    let fx = windowClone._blurCinnamonEffectClone;
    if (fx && windowClone._blurCinnamonEffectSource) {
-      let [x, y] = _stagePosition(windowClone._blurCinnamonEffectSource);
+      let [x, y] = Geometry._stagePosition(windowClone._blurCinnamonEffectSource);
       fx.set_position(Math.round(x), Math.round(y));
    }
 }
@@ -1354,7 +1132,7 @@ function cloneWindowsForBackgroundNow(background, desktopOnly) {
       return;
    }
    let isOsd = background._blurCinnamonName === "OsdWindow";
-   let [blurX, blurY, blurWidth, blurHeight] = getBackgroundClip(background);
+   let [blurX, blurY, blurWidth, blurHeight] = Geometry.getBackgroundClip(background);
    if (blurWidth===0 || blurHeight===0 || !background.is_mapped()) {
       debugMsg( `Blurred background is zero size or unmapped: width ${blurWidth}  height ${blurHeight}  mapped ${background.is_mapped()}` );
       return;
@@ -1393,7 +1171,7 @@ function cloneWindowsForBackgroundNow(background, desktopOnly) {
           let winY2 = winRect.y + winRect.height;
           // The owner always goes in the list, which is cut at the owner further down: while its
           // actor is scaled, its own rect needn't overlap the blur
-          if (metaWindow === metaWindowOwner || rectOverlap(winX, winY, winX2, winY2, blurX, blurY, blurX2, blurY2)) {
+          if (metaWindow === metaWindowOwner || Geometry.rectOverlap(winX, winY, winX2, winY2, blurX, blurY, blurX2, blurY2)) {
               windowsToClone.push(metaWindow);
           }
       }
@@ -1454,52 +1232,6 @@ function cloneWindowsForBackgroundNow(background, desktopOnly) {
    windowsToClone.forEach( (window) => createWindowClone(window, background, desktopOnly) );
 
    return;
-}
-
-// Shared notifier between this extension and the "Rounded Corners" extension, published as
-// global.roundedCornersNotifier. Whichever extension loads first creates it, and neither ever removes
-// it, so either can connect to it at any time, whatever the load order. Each extension disconnects only
-// its own handlers. Rounded Corners emits:
-//   "enabled"                     it started; metaWindow._roundedCornersRadius is now set on every window it rounds
-//   "radius-changed" (metaWindow) that window's _roundedCornersRadius ([top, bottom] in logical pixels,
-//                                 null where Rounded Corners isn't rounding those corners) was set, changed
-//                                 or cleared (undefined)
-//   "disabled"                    it stopped; no window has _roundedCornersRadius any more
-// and keeps notifier.enabled true while it's running.
-function getRoundedCornersNotifier() {
-   let notifier = global.roundedCornersNotifier;
-   if (!notifier || typeof notifier.connect !== "function" || typeof notifier.emit !== "function") {
-      notifier = { enabled: false };
-      Signals.addSignalMethods(notifier);
-      global.roundedCornersNotifier = notifier;
-   }
-   return notifier;
-}
-
-// Shared notifier between this extension and the "Desktop Cube Reloaded" extension, published as
-// global.desktopCubeNotifier. Whichever extension loads first creates it, and neither ever removes
-// it, so either can use it at any time, whatever the load order. Each extension only clears or
-// disconnects what it added itself.
-//   notifier.active               true while the cube is shown. The window group (and with it the
-//                                 desklet container and our desklet backgrounds) is hidden and only
-//                                 drawn through the cube's clones.
-//   notifier.deskletBlurProvider  set by BlurDesklets while desklets are blurred (see
-//                                 BlurDesklets.createDeskletBlur()); the cube calls it for each
-//                                 desklet on each cube face.
-//   notifier.panelBlurProvider    set by BlurPanels while panels are blurred (see
-//                                 BlurPanels.createPanelBlur()); the cube calls it for each panel
-//                                 on each cube face, when it draws the panels on the faces.
-// Desktop Cube emits "cube-starting" and "cube-finished" around the time it is shown. While it is
-// shown, BlurPanels limits Dynamic panel blurs to the desktop window (see
-// BlurPanels._onCubeStarting()).
-function getCubeNotifier() {
-   let notifier = global.desktopCubeNotifier;
-   if (!notifier || typeof notifier.connect !== "function" || typeof notifier.emit !== "function") {
-      notifier = { active: false, deskletBlurProvider: null, panelBlurProvider: null };
-      Signals.addSignalMethods(notifier);
-      global.desktopCubeNotifier = notifier;
-   }
-   return notifier;
 }
 
 // The window manager signals, besides "switch-workspace", after which Cinnamon may move a window actor with a
@@ -1712,7 +1444,7 @@ class CloneManager {
          // While Desktop Cube is shown, desklet backgrounds are unmapped (the window group is hidden)
          // but drawn on every cube face through clones (see BlurDesklets.createDeskletBlur()), so
          // keep their desktop window clones. They are brought up to date when they map again.
-         if (background._blurCinnamonName === "Desklet" && getCubeNotifier().active)
+         if (background._blurCinnamonName === "Desklet" && Utils.getCubeNotifier().active)
             return;
          // An unmapped background can still be visible when a clone is shows (i.e Alt-Tab)
          destroyAllWindowsClones(background);
@@ -1767,11 +1499,11 @@ class CloneManager {
             return;
          }
          if (!background._blurCinnamonMetaWindowOwner || metaWindow.get_window_type() === Meta.WindowType.DESKTOP || isAbove(background._blurCinnamonMetaWindowOwner, metaWindow)) {
-            let [blurX, blurY, blurWidth, blurHeight] = getBackgroundClip(background);
+            let [blurX, blurY, blurWidth, blurHeight] = Geometry.getBackgroundClip(background);
             let blurX2 = blurX + blurWidth;
             let blurY2 = blurY + blurHeight;
             const rect = getWindowCloneRect(metaWindow, background);
-            if (rect && rectOverlap(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, blurX, blurY, blurX2, blurY2))
+            if (rect && Geometry.rectOverlap(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height, blurX, blurY, blurX2, blurY2))
             {
                createWindowClone(metaWindow, background, background._blurCinnamonDesktopOnly)
             }
@@ -1929,10 +1661,10 @@ class CloneManager {
          if (owner && !owner.get_compositor_private())
             return;
          const rect = getWindowCloneRect(metaWindow, background);
-         let [blurX, blurY, blurWidth, blurHeight] = getBackgroundClip(background);
+         let [blurX, blurY, blurWidth, blurHeight] = Geometry.getBackgroundClip(background);
          let blurX2 = blurX + blurWidth;
          let blurY2 = blurY + blurHeight;
-         let overlap = rect && rectOverlap(rect.x, rect.y, rect.x+rect.width, rect.y+rect.height, blurX, blurY, blurX+blurWidth, blurY+blurHeight);
+         let overlap = rect && Geometry.rectOverlap(rect.x, rect.y, rect.x+rect.width, rect.y+rect.height, blurX, blurY, blurX+blurWidth, blurY+blurHeight);
          // Runs on every frame of any window move: skip the stacking check (a native sort) when there's nothing to do
          if (!overlap && !background._blurCinnamonWinClones.some( (clone) => clone._metaWindow === metaWindow ))
             return;
@@ -2634,7 +2366,7 @@ class BlurBase {
       // over the corner effect clip bounds. All three always go on the same actor (effectTarget) -
       // background when unwrapped, viewport when useViewport.
       if (cornerEffect)
-         effectTarget.add_effect_with_name( CORNER_EFFECT_NAME, cornerEffect );
+         effectTarget.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect );
       if (desatEffect)
          effectTarget.add_effect_with_name( DESAT_EFFECT_NAME, desatEffect );
       if (blurEffect)
@@ -2707,7 +2439,7 @@ class BlurBase {
    }
 
    _getCornerEffect(background) {
-      return background.get_effect(CORNER_EFFECT_NAME);
+      return background.get_effect(Geometry.CORNER_EFFECT_NAME);
    }
 
    _getDimmer(background) {
@@ -2717,7 +2449,7 @@ class BlurBase {
    // Updates a background that has no viewport, which only None and Transparent use (see _wantsViewport()), so
    // there is no blur effect to update here: the types that blur are updated by _updateViewportEffects().
    _updateEffects(background, opacity, blendColor, blurType, radius, saturation) {
-      let cornerEffect = background.get_effect(CORNER_EFFECT_NAME);
+      let cornerEffect = background.get_effect(Geometry.CORNER_EFFECT_NAME);
       let desatEffect = background.get_effect(DESAT_EFFECT_NAME);
       let dynamicEffectActive = this._isDynamicEffectActive(background);
       // Remove any dynamic blurring if enabled
@@ -2747,7 +2479,7 @@ class BlurBase {
          background._blurCinnamonGroup = group
          background._blurCinnamonDimmer = dimmer;
          connectDimmerResize(background);
-         if (cornerEffect) { background.add_effect_with_name( CORNER_EFFECT_NAME, cornerEffect ); }
+         if (cornerEffect) { background.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect ); }
          if (desatEffect) { background.add_effect_with_name( DESAT_EFFECT_NAME, desatEffect ); }
          this.parent.add_child(background);
       }
@@ -2771,7 +2503,7 @@ class BlurBase {
          background._blurCinnamonDimmer = dimmer;
          connectDimmerResize(background);
          trackScreenSize(background);
-         if (cornerEffect) { background.add_effect_with_name( CORNER_EFFECT_NAME, cornerEffect ); }
+         if (cornerEffect) { background.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect ); }
          if (desatEffect) { background.add_effect_with_name( DESAT_EFFECT_NAME, desatEffect ); }
          this.parent.add_actor(background);
       }
@@ -2798,7 +2530,7 @@ class BlurBase {
          this._syncLiquidGlassCornerRadius(background);
          return;
       }
-      let ce = background.get_effect(CORNER_EFFECT_NAME);
+      let ce = background.get_effect(Geometry.CORNER_EFFECT_NAME);
       if (ce) {
          ce.radius = radius;
          ce.corners_top = top;
@@ -2811,7 +2543,7 @@ class BlurBase {
             let desatEffect = this._getDesatEffect(background);
             if (desatEffect) background.remove_effect(desatEffect);
             if (blurEffect) background.remove_effect(blurEffect);
-            background.add_effect_with_name( CORNER_EFFECT_NAME, cornerEffect );
+            background.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect );
             if (desatEffect) background.add_effect_with_name( DESAT_EFFECT_NAME, desatEffect );
             if (blurEffect) background.add_effect_with_name( BLUR_EFFECT_NAME, blurEffect );
          }
@@ -2861,7 +2593,7 @@ class BlurBase {
          const existingDesat = this._getDesatEffect(viewport);
          if (existingDesat) viewport.remove_effect(existingDesat);
          if (curEffect) viewport.remove_effect(curEffect);
-         viewport.add_effect_with_name( CORNER_EFFECT_NAME, cornerEffect );
+         viewport.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect );
          if (existingDesat) viewport.add_effect_with_name( DESAT_EFFECT_NAME, existingDesat );
          if (curEffect) viewport.add_effect_with_name( BLUR_EFFECT_NAME, curEffect );
          if (viewport._blurCinnamonGlassRect)
@@ -2960,12 +2692,12 @@ class BlurBase {
 
       width = Math.max(0, width);
       height = Math.max(0, height);
-      const previousCloneClip = cloneManager && background._blurCinnamonWinClones ? getBackgroundClip(background) : null;
+      const previousCloneClip = cloneManager && background._blurCinnamonWinClones ? Geometry.getBackgroundClip(background) : null;
       if (viewport) {
          // Remember the visible rect so the margin can be re-derived if the blur radius/type changes
          viewport._blurCinnamonVisibleRect = [x, y, width, height];
          let margin = (width > 0 && height > 0) ? getViewportMargin(viewport, viewport._blurCinnamonVisibleRect) : 0;
-         let [ex, ey, ew, eh] = getExpandedRect(x, y, width, height, margin);
+         let [ex, ey, ew, eh] = Geometry.getExpandedRect(x, y, width, height, margin);
          background.set_clip(ex, ey, ew, eh);
          viewport.set_position(ex, ey);
          viewport.set_size(ew, eh);
@@ -2994,7 +2726,7 @@ class BlurBase {
       if (cloneManager && background._blurCinnamonWinClones) {
          // Window selection depends on the effective sampling rect, including the blur margin.
          // Geometry and masks still update above even when the required window region is unchanged.
-         const cloneClip = getBackgroundClip(background);
+         const cloneClip = Geometry.getBackgroundClip(background);
          if (!previousCloneClip || cloneClip.some((value, index) => value !== previousCloneClip[index]))
             cloneManager.backgroundClipChanged(background);
       }
@@ -3601,7 +3333,7 @@ class BlurClassicSwitcher extends BlurBase {
             let radius = themeNode.get_border_radius(St.Corner.TOPLEFT);
             this._updateViewportCornerRadius(this._background, this._viewport, (radius/*+6*/)/global.ui_scale, true, true);
          }
-         connectDeferredClip(this._signalManager, actor, () => this._setClip(actor) );
+         Geometry.connectDeferredClip(this._signalManager, actor, () => this._setClip(actor) );
 
          this._setClip(actor)
          // If Dynamic Blurring is enabled, create a workspace clone and add the clone to the background
@@ -3666,7 +3398,7 @@ class BlurPanels extends BlurBase {
       blurPanelsThis = this; // Make the 'this' pointer available in patch functions
 
       // Draw the panel blur on Desktop Cube's faces (see createPanelBlur())
-      this._cubeNotifier = getCubeNotifier();
+      this._cubeNotifier = Utils.getCubeNotifier();
       this._cubeNotifier.panelBlurProvider = this;
       this._cubeDesktopOnly = null;
       this._cubeStartingId = this._cubeNotifier.connect("cube-starting", () => this._onCubeStarting());
@@ -3888,7 +3620,7 @@ class BlurPanels extends BlurBase {
       data.visibilityTimeoutId = Mainloop.timeout_add(delay, () => {
          data.visibilityTimeoutId = 0;
          if (panel.__blurredPanel !== data) return false;
-         if (visible && (panel._hidden || panelHiddenByFullscreen(panel)))
+         if (visible && (panel._hidden || Geometry.panelHiddenByFullscreen(panel)))
             return false;
          if (visible) {
             data.background.show();
@@ -3914,7 +3646,7 @@ class BlurPanels extends BlurBase {
          if (panel && panel.__blurredPanel && panel.__blurredPanel.background && !panel._hidden) {
             background = panel.__blurredPanel.background;
             viewport = panel.__blurredPanel.viewport;
-            if (panelHiddenByFullscreen(panel)) {
+            if (Geometry.panelHiddenByFullscreen(panel)) {
                background.hide();
                if (viewport) viewport.hide();
             } else {
@@ -3975,11 +3707,11 @@ class BlurPanels extends BlurBase {
          let viewport = panel.__blurredPanel.viewport;
          this._syncGlareDirection(panel);
          if (actor.is_visible()) {
-            this._applyBackgroundClip(background, viewport, ...getPanelRect(actor));
+            this._applyBackgroundClip(background, viewport, ...Geometry.getPanelRect(actor));
          } else {
             this._applyBackgroundClip(background, viewport, 0, 0, 0, 0);
          }
-         if (panel._hidden || panel._disabled || panelHiddenByFullscreen(panel)) {
+         if (panel._hidden || panel._disabled || Geometry.panelHiddenByFullscreen(panel)) {
             background.hide();
             if (viewport) viewport.hide();
          } else if (!background.is_visible()) {
@@ -4283,7 +4015,7 @@ class BlurPanels extends BlurBase {
       }
 
       blurredPanel.signalManager = new SignalManager.SignalManager(null);
-      connectDeferredClip(blurredPanel.signalManager, actor, () => this._setClip(panel) );
+      Geometry.connectDeferredClip(blurredPanel.signalManager, actor, () => this._setClip(panel) );
       blurredPanel.signalManager.connect(actor, "enter-event", () => this._onEnterEvent(panel) );
       blurredPanel.signalManager.connect(actor, "leave-event", () => this._onLeaveEvent(panel) );
       // Other code (e.g. the Centered Cinnamon Dock extension) can restyle, fade, scale or hide the panel directly
@@ -4615,7 +4347,7 @@ class BlurPanels extends BlurBase {
    // Functions that will be monkey patched over the Panel functions
    blurEnable(...params) {
       try {
-         if (this.__blurredPanel && this.__blurredPanel.background && !panelHiddenByFullscreen(this) && !this._hidden) {
+         if (this.__blurredPanel && this.__blurredPanel.background && !Geometry.panelHiddenByFullscreen(this) && !this._hidden) {
             // Only show the blurred background after the panel animation is almost done
             blurPanelsThis._queuePanelVisibility(this, true, AUTOHIDE_ANIMATION_TIME * 1000 * .9);
          }
@@ -6649,7 +6381,7 @@ class BlurApplications extends BlurBase {
             signalManager.connect(compositor, "notify::allocation", () => { this._updateRect(compositor); this._queueSetClip(compositor); } );
             signalManager.connect(metaWindow, "position-changed", () => this._queueSetClip(compositor) );
             // Window animations also change the actor in ways that don't change its allocation
-            for (let signal of STAGE_TRANSFORM_SIGNALS)
+            for (let signal of Geometry.STAGE_TRANSFORM_SIGNALS)
                signalManager.connect(compositor, signal, () => this._queueSetClip(compositor) );
             // During some of them a resized window gets a texture of its new size, but no new allocation
             let texture = compositor.get_texture();
@@ -6763,7 +6495,7 @@ class BlurApplications extends BlurBase {
    // Follow the "Rounded Corners" extension through the notifier shared with it (see
    // getRoundedCornersNotifier()). It's there whatever order the extensions load in.
    _connectRoundedCornersNotifier() {
-      let notifier = getRoundedCornersNotifier();
+      let notifier = Utils.getRoundedCornersNotifier();
       this._roundedCornersNotifier = notifier;
       this._roundedCornersSignalIds = [
          notifier.connect("radius-changed", (emitter, metaWindow) => this._queueRoundedCornersUpdate(metaWindow)),
@@ -6872,7 +6604,7 @@ class BlurApplications extends BlurBase {
       let data = compositor._blurCinnamonDataWindow;
       if (!data)
          return;
-      let rect = _frameInActorCoordinates(data.metaWindow, compositor, data.rect);
+      let rect = Geometry._frameInActorCoordinates(data.metaWindow, compositor, data.rect);
       // If the window is shaded or the blur is for the titlebar only, then we only want to blur under the title bar.
       if (rect !== data.rect && (data.metaWindow.is_shaded() || data.titlebarsOnly)) {
          //let clientRect = data.metaWindow.frame_rect_to_client_rect(rect);
@@ -6913,7 +6645,7 @@ class BlurApplications extends BlurBase {
             return;
          }
 
-         let transform = _stageTransform(compositor);
+         let transform = Geometry._stageTransform(compositor);
          let [ox, oy, sx, sy] = transform;
          // When wrapped in a viewport (see _createBackgroundAndEffects's useViewport), data.background
          // stays a genuinely shown/positioned/clipped actor in its own right - not just a clone source - so
@@ -6972,9 +6704,9 @@ class BlurApplications extends BlurBase {
             // The monitors the window is drawn on now, which an animation can change
             const stageRect = [ox + sx * rect.x, oy + sy * rect.y, sx * rect.width, sy * rect.height];
             let margin = getViewportMargin(data.viewport, data.viewport._blurCinnamonSamplingRect, stageRect);
-            let bounds = getSamplingBounds(...stageRect);
-            bounds = _stageRectInActorCoordinates(transform, bounds, rect.x + rect.width / 2, rect.y + rect.height / 2);
-            let [ex, ey, ew, eh] = getExpandedRect(rect.x, rect.y, rect.width, rect.height, margin, bounds);
+            let bounds = Geometry.getSamplingBounds(...stageRect);
+            bounds = Geometry._stageRectInActorCoordinates(transform, bounds, rect.x + rect.width / 2, rect.y + rect.height / 2);
+            let [ex, ey, ew, eh] = Geometry.getExpandedRect(rect.x, rect.y, rect.width, rect.height, margin, bounds);
             data.background.set_clip( ox + sx * ex, oy + sy * ey, sx * ew, sy * eh );
 
             // Title-bar-only blur: the margin below the title bar lies over this window's own opaque body,
@@ -7300,7 +7032,14 @@ class BlurApplications extends BlurBase {
       }
    }
 
+   // Not used at the moment: _getSettings() never lets Plank be blurred, because property_get() crashes Cinnamon.
    _getPlankBlurRegion(xid) {
+      // Imported here so that the extension still loads where these aren't available (GdkX11 is X11 only)
+      imports.gi.versions.Gdk = '3.0';
+      imports.gi.versions.GdkX11 = '3.0';
+      const Gdk = imports.gi.Gdk;
+      const GdkX11 = imports.gi.GdkX11;
+
       let display = Gdk.Display.get_default();
       let gdkWindow = GdkX11.X11Window.foreign_new_for_display(display, xid);
       if (!gdkWindow)
@@ -7344,11 +7083,12 @@ class BlurApplications extends BlurBase {
 
    _setClipPlank(metaWindow) {
       let compositor = metaWindow.get_compositor_private();
-      let data = compositor._blurCinnamonDataWindow;
+      let data = compositor ? compositor._blurCinnamonDataWindow : null;
+      if (!data)
+         return;
       if (!compositor.is_mapped()) {
          log( "plank is currently unmapped" );
-         if (data)
-            data.background.hide();
+         data.background.hide();
          return;
       }
       try {
@@ -7359,7 +7099,7 @@ class BlurApplications extends BlurBase {
             if (cornerEffect) {
                log( `setclip using corner effect: ${result.x}, ${result.y}, ${result.width}, ${result.height}` );
                cornerEffect.clip = [result.x+2, result.y+2, result.width-3, result.height-3];
-               this._updateCornerRadius(data.background, radius);
+               this._updateCornerRadius(data.background, result.radiusTopLeft);
             } else {
                log( `setClip using background: ${result.x}, ${result.y}, ${result.width}, ${result.height}` );
                data.background.set_clip( result.x, result.y, result.width, result.height );
@@ -7469,7 +7209,7 @@ class BlurFocusEffect extends BlurBase {
       // By adding the corner effect after the blur effect, the blur effect will spill over the clip border slightly (based on the blur radius).
       // This gives a glow type of effect around the windows border best seen when the focused window is obove other windows.
       this._background.add_effect_with_name( BLUR_EFFECT_NAME, this._blurEffect );
-      this._background.add_effect_with_name( CORNER_EFFECT_NAME, this._cornerEffect );
+      this._background.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, this._cornerEffect );
       this._background.hide();
       this._onFocusChanged();
    }
@@ -7501,7 +7241,7 @@ class BlurFocusEffect extends BlurBase {
       // Deferred for the same reason as BlurApplications._queueSetClip()
       this._signalManager.connect(this._focusedCompositor, "notify::allocation", () => { this._updateRect(); this._queueSetClip(); } );
       this._signalManager.connect(window, "position-changed", () => this._queueSetClip() );
-      for (let signal of STAGE_TRANSFORM_SIGNALS)
+      for (let signal of Geometry.STAGE_TRANSFORM_SIGNALS)
          this._signalManager.connect(this._focusedCompositor, signal, () => this._queueSetClip() );
       this._focusedTexture = this._focusedCompositor.get_texture();
       if (this._focusedTexture)
@@ -7535,7 +7275,7 @@ class BlurFocusEffect extends BlurBase {
       if (this._focusedCompositor) {
          this._signalManager.disconnect("notify::allocation", this._focusedCompositor );
          this._signalManager.disconnect("position-changed", this._focusedWindow );
-         for (let signal of STAGE_TRANSFORM_SIGNALS)
+         for (let signal of Geometry.STAGE_TRANSFORM_SIGNALS)
             this._signalManager.disconnect(signal, this._focusedCompositor );
          if (this._focusedTexture)
             this._signalManager.disconnect("size-changed", this._focusedTexture );
@@ -7552,13 +7292,13 @@ class BlurFocusEffect extends BlurBase {
    // See BlurApplications._updateRect()
    _updateRect() {
       if (this._focusedCompositor)
-         this._rect = _frameInActorCoordinates(this._focusedWindow, this._focusedCompositor, this._rect);
+         this._rect = Geometry._frameInActorCoordinates(this._focusedWindow, this._focusedCompositor, this._rect);
    }
 
    _setClip() {
       if (this._focusedCompositor) {
          // Follow the compositor through window animations, see BlurApplications._setClip()
-         let [ox, oy, sx, sy] = _stageTransform(this._focusedCompositor);
+         let [ox, oy, sx, sy] = Geometry._stageTransform(this._focusedCompositor);
          if (!(sx > 0 && sy > 0))
             return;
 
@@ -7614,7 +7354,7 @@ class BlurDesklets extends BlurBase {
       blurDeskletsThis = this; // Make "this" available to monkey patched functions
 
       // Draw the desklet blur on Desktop Cube's faces (see createDeskletBlur())
-      this._cubeNotifier = getCubeNotifier();
+      this._cubeNotifier = Utils.getCubeNotifier();
       this._cubeNotifier.deskletBlurProvider = this;
 
       this.original_createDesklets = DeskletManager._createDesklets;
@@ -7771,7 +7511,7 @@ class BlurDesklets extends BlurBase {
          background.show();
          if (viewport) viewport.show();
          desklet._blurCinnamonSignalManager = new SignalManager.SignalManager(null);
-         connectDeferredClip(desklet._blurCinnamonSignalManager, desklet.actor, () => this._setClip(desklet) );
+         Geometry.connectDeferredClip(desklet._blurCinnamonSignalManager, desklet.actor, () => this._setClip(desklet) );
          //desklet._blurCinnamonSignalManager.connect(desklet, "destroy", () => this._deskletRemoved(desklet) );
          if (isDynamicBlurType(blurType)) {
             this._createDynamicEffect(background, global.desklet_container, true);
