@@ -753,41 +753,10 @@ function updateWindowCloneGeometry(windowClone, background, rect) {
       windowClone.set_size(rect.width, rect.height);
 }
 
-// Painting a window clone paints its source window, including that window's own blurred background
-// and the window clones in it. If following those clones leads back to `background`, adding a clone
-// of `source` to it would make the stage paint loop forever ("too much recursion" in UiActor.vfunc_paint,
-// then a crash). createWindowClone() already removes the direct A <-> B case; this also catches longer
-// loops (A -> B -> C -> A) left behind when only some backgrounds have been rescanned after a stacking
-// change (i.e. restoring a minimized window). Returns the window backgrounds on the way, or null if
-// there is no loop.
-function findCloneLoop(background, source) {
-   let seen = new Set();
-   let visited = [];
-   let stack = [source];
-   let loop = false;
-   while (stack.length) {
-      let actor = stack.pop();
-      if (!actor || seen.has(actor))
-         continue;
-      seen.add(actor);
-      if (actor.contains(background))
-         loop = true;
-      let bg = actor._blurCinnamonDataWindow ? actor._blurCinnamonDataWindow.background : null;
-      if (!bg || !bg._blurCinnamonWinClones)
-         continue;
-      visited.push(bg);
-      for (const clone of bg._blurCinnamonWinClones)
-         stack.push(clone.get_source());
-   }
-   return loop ? visited : null;
-}
-
 // Log a clone loop that was refused and rescan the backgrounds on it, so they rebuild their clones
 // from the current stacking order.
 function refuseCloneLoop(background, metaWindow, loopBackgrounds) {
-   let owner = background._blurCinnamonMetaWindowOwner;
-   let names = loopBackgrounds.map( (bg) => bg._blurCinnamonMetaWindowOwner ? `"${bg._blurCinnamonMetaWindowOwner.get_title()}"` : bg._blurCinnamonName );
-   log( `BlurCinnamon: not cloning "${metaWindow.get_title()}" into the background of ${owner ? `"${owner.get_title()}"` : background._blurCinnamonName}, it would paint itself through ${names.join(" -> ")}` );
+   Utils.logCloneLoop(background, metaWindow, loopBackgrounds);
    for (const bg of loopBackgrounds)
       cloneWindowsForBackground(bg, bg._blurCinnamonDesktopOnly);
    cloneWindowsForBackground(background, background._blurCinnamonDesktopOnly);
@@ -795,7 +764,7 @@ function refuseCloneLoop(background, metaWindow, loopBackgrounds) {
 
 function createWindowClone(metaWindow, background, desktopOnly) {
    // The wallpaper already comes from the WallpaperTracker clone at the bottom of the group
-   if (hasStaticWallpaper(background) && isWallpaperWindow(metaWindow))
+   if (Utils.hasStaticWallpaper(background) && Utils.isWallpaperWindow(metaWindow))
       return null;
    let owner = background._blurCinnamonMetaWindowOwner;
    if (background.is_mapped() && owner !== metaWindow && (!desktopOnly || metaWindow.get_window_type() === Meta.WindowType.DESKTOP) &&
@@ -816,7 +785,7 @@ function createWindowClone(metaWindow, background, desktopOnly) {
             destroyClones(blurData.background, (clone) => clone._metaWindow === owner );
          }
       }
-      let loopBackgrounds = findCloneLoop(background, compositor);
+      let loopBackgrounds = Utils.findCloneLoop(background, compositor);
       if (loopBackgrounds) {
          refuseCloneLoop(background, metaWindow, loopBackgrounds);
          return null;
@@ -1160,7 +1129,7 @@ function cloneWindowsForBackgroundNow(background, desktopOnly) {
       if (compositor.visible &&
          (!desktopOnly || metaWindow.get_window_type() === Meta.WindowType.DESKTOP) &&
           metaWindow.get_window_type() !== Meta.WindowType.OVERRIDE_OTHER /*&& metaWindow.get_wm_class() !== "Nemo-desktop"*/ &&
-          !(hasStaticWallpaper(background) && isWallpaperWindow(metaWindow))) {
+          !(Utils.hasStaticWallpaper(background) && Utils.isWallpaperWindow(metaWindow))) {
 
           let winRect = getWindowCloneRect(metaWindow, background);
           if (!winRect)
@@ -1394,6 +1363,13 @@ class CloneManager {
          return;
       this.cancelPendingRefresh(background);
       this.refreshBackgroundNow(background);
+   }
+
+   // Drop a background's own clones of the wallpaper window. For WallpaperTracker, when it gives a
+   // background that is already dynamic a wallpaper clone (see hasStaticWallpaper()).
+   dropWallpaperClones(background) {
+      if (this._backgrounds.indexOf(background) !== -1)
+         destroyClones(background, (clone) => Utils.isWallpaperWindow(clone._metaWindow));
    }
 
    isDynamicEffectActive(background) {
@@ -1734,21 +1710,6 @@ class CloneManager {
 // Signal handlers on window actors / backgrounds use the signal's own emitter argument rather than
 // closing over the actor, so no handler holds a JS reference back to the object it's connected to.
 // ---------------------------------------------------------------------------------------------
-const WALLPAPER_WM_CLASS = "Csd-background";
-
-function isWallpaperWindow(metaWindow) {
-   return !!metaWindow && metaWindow.get_window_type() === Meta.WindowType.DESKTOP && metaWindow.get_wm_class() === WALLPAPER_WM_CLASS;
-}
-
-// True when background carries WallpaperTracker clones (Wayland, non-Transparent)
-function hasStaticWallpaper(background) {
-   return !!background._blurCinnamonWallpaperClones;
-}
-
-// True when Muffin can create the wallpaper actors itself (Cinnamon 6.8+, layer-shell wallpaper)
-function hasLayerShellBackgrounds() {
-   return typeof Meta.create_background_for_monitor === "function";
-}
 
 // Give background a wallpaper clone (Wayland only). Safe to call repeatedly.
 function addStaticWallpaper(background) {
@@ -1777,7 +1738,7 @@ class WallpaperTracker {
       this._windows = [];   // csd-background MetaWindows being cloned (one, or possibly one per monitor)
       this._mapId = 0;
       this._monitorsChangedId = 0;
-      this._useLayerShell = hasLayerShellBackgrounds();
+      this._useLayerShell = Utils.hasLayerShellBackgrounds();
       if (this._useLayerShell) {
          // The per-monitor actors follow their layer surfaces by themselves, but the set of monitors
          // (and their positions) is fixed when they're created, so rebuild them on a layout change.
@@ -1809,8 +1770,8 @@ class WallpaperTracker {
          this._windows.forEach( (metaWindow) => this._addClone(background, metaWindow) );
       }
       // If this background was already dynamic, drop CloneManager's own csd-background clone
-      if (background._blurCinnamonWinClones)
-         destroyClones(background, (clone) => isWallpaperWindow(clone._metaWindow));
+      if (cloneManager)
+         cloneManager.dropWallpaperClones(background);
       debugMsg( `Added wallpaper clone(s) to background "${background._blurCinnamonName}", ${this._backgrounds.length} wallpaper backgrounds` );
    }
 
@@ -1831,7 +1792,7 @@ class WallpaperTracker {
 
    _onWindowMapped(actor) {
       let metaWindow = actor.get_meta_window ? actor.get_meta_window() : null;
-      if (!isWallpaperWindow(metaWindow) || this._windows.indexOf(metaWindow) !== -1)
+      if (!Utils.isWallpaperWindow(metaWindow) || this._windows.indexOf(metaWindow) !== -1)
          return;
       let compositor = metaWindow.get_compositor_private();
       if (!compositor)
@@ -1884,9 +1845,12 @@ class WallpaperTracker {
          return;
       // Backgrounds sit at the stage origin, so the window's buffer rect is the clone's position
       // in the group - same convention as createWindowClone().
-      let loopBackgrounds = findCloneLoop(background, compositor);
+      let loopBackgrounds = Utils.findCloneLoop(background, compositor);
       if (loopBackgrounds) {
-         refuseCloneLoop(background, metaWindow, loopBackgrounds);
+         Utils.logCloneLoop(background, metaWindow, loopBackgrounds);
+         // Let the backgrounds on the loop rebuild their clones from the current stacking order
+         if (cloneManager)
+            [...loopBackgrounds, background].forEach( (bg) => cloneManager.refreshBackground(bg) );
          return;
       }
       let rect = metaWindow.get_buffer_rect();
@@ -5165,7 +5129,7 @@ class BlurDesktop extends BlurBase {
             this._backgroundChangedId = Main.backgroundManager.connect("changed", () => this._queueSyncTargets());
       } else if (Meta.is_wayland_compositor()) {
          this._mapId = global.window_manager.connect("map", (wm, actor) => {
-            if (isWallpaperWindow(actor.get_meta_window ? actor.get_meta_window() : null))
+            if (Utils.isWallpaperWindow(actor.get_meta_window ? actor.get_meta_window() : null))
                this._queueSyncTargets();
          });
       }
@@ -5213,7 +5177,7 @@ class BlurDesktop extends BlurBase {
          return global.get_background_actors() || [];
       if (!Meta.is_wayland_compositor())
          return global.background_actor ? [global.background_actor] : [];
-      let actor = global.get_window_actors().find( (a) => isWallpaperWindow(a.get_meta_window()) );
+      let actor = global.get_window_actors().find( (a) => Utils.isWallpaperWindow(a.get_meta_window()) );
       return actor ? [actor] : [];
    }
 
@@ -6986,7 +6950,7 @@ class BlurApplications extends BlurBase {
                    Meta.WindowType.DOCK, Meta.WindowType.DESKTOP];
       let windows = global.display.list_windows(0).filter(w =>
          types.includes(w.get_window_type()) && !w.minimized && w.showing_on_its_workspace() &&
-         w.get_wm_class() !== "Nemo-desktop" && !isWallpaperWindow(w) &&
+         w.get_wm_class() !== "Nemo-desktop" && !Utils.isWallpaperWindow(w) &&
          (w.is_on_all_workspaces() || w.get_workspace() === workspace));
       windows = global.display.sort_windows_by_stacking(windows);   // bottom to top
       for (let i = windows.length - 1; i >= 0; i--) {

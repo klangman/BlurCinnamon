@@ -1,5 +1,6 @@
 const GLib = imports.gi.GLib;
 const Cogl = imports.gi.Cogl;
+const Meta = imports.gi.Meta;
 const Signals = imports.signals;
 
 const UUID = "BlurCinnamon@klangman";
@@ -175,4 +176,57 @@ function getCubeNotifier() {
       global.desktopCubeNotifier = notifier;
    }
    return notifier;
+}
+
+// The window csd-background draws the wallpaper into on Wayland (see WallpaperTracker)
+const WALLPAPER_WM_CLASS = "Csd-background";
+
+function isWallpaperWindow(metaWindow) {
+   return !!metaWindow && metaWindow.get_window_type() === Meta.WindowType.DESKTOP && metaWindow.get_wm_class() === WALLPAPER_WM_CLASS;
+}
+
+// True when background carries WallpaperTracker clones (Wayland, non-Transparent)
+function hasStaticWallpaper(background) {
+   return !!background._blurCinnamonWallpaperClones;
+}
+
+// True when Muffin can create the wallpaper actors itself (Cinnamon 6.8+, layer-shell wallpaper)
+function hasLayerShellBackgrounds() {
+   return typeof Meta.create_background_for_monitor === "function";
+}
+
+// Painting a window clone paints its source window, including that window's own blurred background
+// and the window clones in it. If following those clones leads back to `background`, adding a clone
+// of `source` to it would make the stage paint loop forever ("too much recursion" in UiActor.vfunc_paint,
+// then a crash). createWindowClone() already removes the direct A <-> B case; this also catches longer
+// loops (A -> B -> C -> A) left behind when only some backgrounds have been rescanned after a stacking
+// change (i.e. restoring a minimized window). Returns the window backgrounds on the way, or null if
+// there is no loop.
+function findCloneLoop(background, source) {
+   let seen = new Set();
+   let visited = [];
+   let stack = [source];
+   let loop = false;
+   while (stack.length) {
+      let actor = stack.pop();
+      if (!actor || seen.has(actor))
+         continue;
+      seen.add(actor);
+      if (actor.contains(background))
+         loop = true;
+      let bg = actor._blurCinnamonDataWindow ? actor._blurCinnamonDataWindow.background : null;
+      if (!bg || !bg._blurCinnamonWinClones)
+         continue;
+      visited.push(bg);
+      for (const clone of bg._blurCinnamonWinClones)
+         stack.push(clone.get_source());
+   }
+   return loop ? visited : null;
+}
+
+// Log that a clone of metaWindow was not added to background because of the loop findCloneLoop() found.
+function logCloneLoop(background, metaWindow, loopBackgrounds) {
+   let owner = background._blurCinnamonMetaWindowOwner;
+   let names = loopBackgrounds.map( (bg) => bg._blurCinnamonMetaWindowOwner ? `"${bg._blurCinnamonMetaWindowOwner.get_title()}"` : bg._blurCinnamonName );
+   log( `BlurCinnamon: not cloning "${metaWindow.get_title()}" into the background of ${owner ? `"${owner.get_title()}"` : background._blurCinnamonName}, it would paint itself through ${names.join(" -> ")}` );
 }
