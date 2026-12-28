@@ -5151,6 +5151,10 @@ class BlurApplications extends BlurBase {
       }
    }
 
+   _supportsCopySource() {
+      return true;
+   }
+
    _supportsDynamicBlur() {
       return true;
    }
@@ -6986,9 +6990,8 @@ function getGtkCssPath() {
    return GLib.build_filenamev([GLib.get_user_config_dir(), "blur-cinnamon", "gtk3.css"]);
 }
 
-// Title bar only blur is X11 only (the option is hidden under Wayland)
 function gtkTitlebarCssEnabled() {
-   return !!(settings && settings.enableWindowEffects && settings.windowsTitlebarBlur && !Meta.is_wayland_compositor());
+   return !!(settings && settings.enableWindowEffects && settings.windowsTitlebarBlur);
 }
 
 function buildGtkTitlebarCss() {
@@ -7012,6 +7015,11 @@ function buildGtkTitlebarCss() {
 // Regenerate the stylesheet from the enabled sections, and add or remove its @import in the user's gtk.css.
 // remove: take the @import out whatever is enabled (Blur Cinnamon is being disabled).
 function syncGtkCss(remove = false) {
+   // Title bar only blur is X11 only (the option is hidden under Wayland), so don't add the @import there. Don't take it
+   // out either while the option is on: the next X11 session reads gtk.css before enable() could add it back, and its
+   // title bars would stay opaque until Cinnamon is restarted.
+   if (!remove && Meta.is_wayland_compositor() && gtkTitlebarCssEnabled())
+      return;
    try {
       let sections = [];
       if (!remove && gtkTitlebarCssEnabled())

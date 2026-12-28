@@ -24,6 +24,7 @@ const debugMsg = Utils.debugMsg;
 const GTYPE_SUFFIX = Math.floor(Math.random() * 100000) + 1;
 
 var CAPTURE_EFFECT_NAME = "blurcinnamon-capture";
+const LAYER_EFFECT_NAME = "blurcinnamon-layer";
 
 // Muffin's Cogl has the older name of this function, and only this deprecated way to make an empty texture from JS
 const blitFramebuffer = Cogl.Framebuffer.prototype.blit ? (src, ...args) => src.blit(...args) : Cogl.blit_framebuffer;
@@ -98,6 +99,42 @@ function dropSpareBuffers() {
    spareBuffers = [];
 }
 
+// Burn-My-Windows draws some of its effects above all of the windows (see the comment on it in CloneManager.js), and the
+// windows that are above the animated one again on top of that, as clones in a layer. So such a window is painted twice in
+// a frame, and what is behind it the second time, which is the one that the user sees, is different.
+//
+// That layer comes right after the one with the animated window, in both ways that Burn-My-Windows builds them
+// (LayeredEffect.create() and _setupEffect() there).
+function getLayersAboveEffects() {
+   const layers = [];
+   for (const actor of global.get_window_actors()) {
+      const container = actor._bmwEffectContainer;
+      const layer = container && container.get_stage() ? container.get_next_sibling() : null;
+      if (layer)
+         layers.push(layer);
+   }
+   return layers;
+}
+
+// The layer of those that is being painted now, if any
+let paintingLayer = null;
+
+// Goes on such a layer, to keep paintingLayer up to date
+const LayerEffect = GObject.registerClass({
+   GTypeName: `BlurCinnamonLayerEffect_${GTYPE_SUFFIX}`
+}, class LayerEffect extends Clutter.Effect {
+   vfunc_paint(paintContext, flags) {
+      const actor = this.get_actor();
+      const previous = paintingLayer;
+      paintingLayer = actor;
+      try {
+         actor.continue_paint(paintContext);
+      } finally {
+         paintingLayer = previous;
+      }
+   }
+});
+
 // Copies what is behind the viewport it is on, into copy.buffer (see attachCopy()). It draws nothing itself.
 //
 // This has to be the first effect of the viewport, before the corner effect. The others are offscreen effects: once
@@ -113,12 +150,15 @@ const CaptureEffect = GObject.registerClass({
    vfunc_paint(paintContext, flags) {
       const actor = this.get_actor();
       const copy = this.copy;
-      // Keep the last copy when what belongs behind the viewport isn't drawn there now: when it is painted through a
-      // clone or, for one that stays in place meanwhile, while the windows are hidden (Expo, Overview)
-      if (copy && !copy.failed && !copy.paused && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) &&
-          !actor.is_in_clone_paint() && (global.window_group.visible || !copy.keepWithoutWindows)) {
+      const dirty = !!(flags & Clutter.EffectPaintFlags.ACTOR_DIRTY);
+      const layer = actor.is_in_clone_paint() ? paintingLayer : null;
+      if (copy && !copy.failed && !copy.paused && (dirty || layer) && this._canCapture(actor, copy, layer)) {
          try {
-            this._capture(actor, copy, paintContext);
+            this._capture(actor, copy, paintContext, layer);
+            // It was painted before in this frame, so the next effects would draw the result that they still have. This
+            // makes them see a dirty actor. The redraw it queues doesn't start a frame, as one is being painted now.
+            if (layer && !dirty)
+               actor.queue_redraw();
          } catch (e) {
             copy.failed = true;   // Not on every frame
             global.logError(e, "BlurCinnamon: couldn't copy what is behind a blurred background");
@@ -127,7 +167,19 @@ const CaptureEffect = GObject.registerClass({
       actor.continue_paint(paintContext);
    }
 
-   _capture(actor, copy, paintContext) {
+   // Keep the last copy when what belongs behind the viewport isn't drawn there now: when it is painted through a clone
+   // or, for one that stays in place meanwhile, while the windows are hidden (Expo, Overview).
+   // But Burn-My-Windows' clones, of the window that it animates and of those above that one, are at the window's own
+   // place and above what is behind it.
+   _canCapture(actor, copy, layer) {
+      if (!global.window_group.visible)
+         return !copy.keepWithoutWindows && !actor.is_in_clone_paint();
+      return !actor.is_in_clone_paint() || !!layer || !!actor.get_parent()._bmwEffectContainer;
+   }
+
+   // layer: only copy the part inside of this actor, and keep the rest of the copy that was made earlier in the frame.
+   // The window itself has been painted there since then.
+   _capture(actor, copy, paintContext, layer) {
       const [x, y] = actor.get_transformed_position();
       const [width, height] = actor.get_transformed_size();
       if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0)
@@ -141,6 +193,7 @@ const CaptureEffect = GObject.registerClass({
       if (copy.buffer && !bufferFits(copy.buffer, copyWidth, copyHeight)) {
          releaseBuffer(copy.buffer);
          copy.buffer = null;
+         copy.rect = null;
       }
       if (!copy.buffer)
          copy.buffer = acquireBuffer(copyWidth, copyHeight, fb.get_context());
@@ -148,14 +201,28 @@ const CaptureEffect = GObject.registerClass({
       // Only what is inside the framebuffer can be copied
       const left = Math.round((x - layout.x) * scale);
       const top = Math.round((y - layout.y) * scale);
-      const x1 = Math.max(0, left), y1 = Math.max(0, top);
-      const x2 = Math.min(fb.get_width(), left + copyWidth);
-      const y2 = Math.min(fb.get_height(), top + copyHeight);
+      let x1 = Math.max(0, left), y1 = Math.max(0, top);
+      let x2 = Math.min(fb.get_width(), left + copyWidth);
+      let y2 = Math.min(fb.get_height(), top + copyHeight);
+      const onlyLayer = !!layer && !!copy.rect;
+      if (onlyLayer) {
+         const [layerX, layerY] = layer.get_transformed_position();
+         const [layerWidth, layerHeight] = layer.get_transformed_size();
+         x1 = Math.max(x1, Math.ceil((layerX - layout.x) * scale));
+         y1 = Math.max(y1, Math.ceil((layerY - layout.y) * scale));
+         x2 = Math.min(x2, Math.floor((layerX + layerWidth - layout.x) * scale));
+         y2 = Math.min(y2, Math.floor((layerY + layerHeight - layout.y) * scale));
+      }
       if (x2 <= x1 || y2 <= y1)
          return;
       blitFramebuffer(fb, copy.buffer.offscreen, x1, y1, x1 - left, y1 - top, x2 - x1, y2 - y1);
-      copy.rect = [x, y, x + copyWidth / scale, y + copyHeight / scale,
-                   0, 0, copyWidth / copy.buffer.width, copyHeight / copy.buffer.height];
+      if (onlyLayer)
+         return;
+      // Not the parts that couldn't be copied (of a window that is partly off the screen): those still have whatever was
+      // in the buffer before
+      copy.rect = [x + (x1 - left) / scale, y + (y1 - top) / scale, x + (x2 - left) / scale, y + (y2 - top) / scale,
+                   (x1 - left) / copy.buffer.width, (y1 - top) / copy.buffer.height,
+                   (x2 - left) / copy.buffer.width, (y2 - top) / copy.buffer.height];
    }
 });
 
@@ -177,8 +244,8 @@ function attachCopy(background) {
    // buffer: what the copy is in, see acquireBuffer(). rect: where it belongs on the stage and where it is in the
    // buffer's texture, as [x1, y1, x2, y2, u1, v1, u2, v2], or null when there is no copy. failed: copying threw an
    // error. paused: neither copy nor draw it, see BlurBase._setCopyPaused(). keepWithoutWindows: don't make a new copy
-   // while the windows are hidden.
-   const copy = { buffer: null, rect: null, failed: false, paused: false, keepWithoutWindows: false };
+   // while the windows are hidden. mappedId: signal of the viewport, see CopyManager.addBackground().
+   const copy = { buffer: null, rect: null, failed: false, paused: false, keepWithoutWindows: false, mappedId: 0 };
    const group = background._blurCinnamonGroup;
    const actor = new Clutter.Actor({ reactive: false, width: group.width, height: group.height });
    const drawEffect = new DrawCopyEffect();
@@ -209,7 +276,9 @@ const SHADOW_REACH = 40;
 //
 // The windows, the desktop, the desklets and the wallpaper are all in global.window_group. Clutter emits "queue-redraw"
 // on it for everything in it that is going to be redrawn, before the frame is painted and early enough for more
-// redraws to be queued for that same frame. That includes the blurred backgrounds inside of windows.
+// redraws to be queued for that same frame. That includes the blurred backgrounds inside of windows. So a background
+// is only painted again for what is below it: otherwise it would do that for itself, without end. A change below a
+// stack of blurred windows goes up through all of them this way, in the same frame.
 //
 // Other extensions can draw right above that group and still below the backgrounds. Burn-My-Windows does for the effects
 // that need more room than the window has (see the comment on it in CloneManager.js). So the same goes for the actors in
@@ -219,6 +288,16 @@ var CopyManager = class CopyManager {
    constructor(backgroundParent) {
       this._backgrounds = [];
       this._backgroundParent = backgroundParent;
+      // The backgrounds that are already going to be painted again in this frame. Once is enough, as it is for the whole
+      // viewport. It also makes sure that two of them can never keep redrawing each other, which would hang Cinnamon:
+      // Clutter handles the redraws that are queued while it handles others until there are none left.
+      this._redrawn = new Set();
+      this._layersChecked = false;
+      this._windowsAboveEffects = new Set();
+      this._beforeUpdateId = global.stage.connect("before-update", () => {
+         this._redrawn.clear();
+         this._layersChecked = false;
+      });
       this._uiRedrawId = Main.uiGroup.connect("queue-redraw", (group, origin) => {
          this._onUiQueueRedraw(origin);
          return false;
@@ -247,9 +326,42 @@ var CopyManager = class CopyManager {
             sibling = sibling.get_previous_sibling();
          below = (sibling === child);
       }
-      // No check for overlap: an effect can draw outside of its actor
-      if (below)
-         this._backgrounds.forEach( (background) => this._redraw(background) );
+      // No check for overlap: an effect can draw outside of its actor. The backgrounds in windows are below it.
+      if (!below)
+         return;
+      this._backgrounds.forEach( (background) => {
+         if (!this._windowGroup.contains(background))
+            this._redraw(background);
+      });
+      this._redrawAboveEffects();
+   }
+
+   // Paint the backgrounds in the windows that Burn-My-Windows draws on top of its effect again, see
+   // getLayersAboveEffects(). Once per frame, as those are cloned: their own redraws end up here too.
+   _redrawAboveEffects() {
+      if (this._layersChecked)
+         return;
+      this._layersChecked = true;
+      // Including those that were there last time, so that the end of the effect doesn't stay in their copy
+      const windows = new Set(this._windowsAboveEffects);
+      this._windowsAboveEffects.clear();
+      for (const layer of getLayersAboveEffects()) {
+         if (!layer.get_effect(LAYER_EFFECT_NAME))
+            layer.add_effect_with_name(LAYER_EFFECT_NAME, new LayerEffect());
+         for (const clone of layer.get_children()) {
+            const source = clone instanceof Clutter.Clone ? clone.get_source() : null;
+            if (source) {
+               windows.add(source);
+               this._windowsAboveEffects.add(source);
+            }
+         }
+      }
+      if (windows.size === 0)
+         return;
+      this._backgrounds.forEach( (background) => {
+         if (windows.has(background.get_parent()))
+            this._redraw(background);
+      });
    }
 
    _onQueueRedraw(origin) {
@@ -264,9 +376,11 @@ var CopyManager = class CopyManager {
       }
       // Go by the whole window rather than the actor in it, as the window's transform isn't on that one
       let windowActor = null;
+      const path = new Map([[origin, null]]);   // Each actor from origin up to the group, with its child on that path
       for (let actor = origin ; actor && actor !== this._windowGroup ; actor = actor.get_parent()) {
          if (actor instanceof Meta.WindowActor)
             windowActor = actor;
+         path.set(actor.get_parent(), actor);
       }
       const rect = this._getRect(windowActor || origin);
       // A window that moves away has to disappear from the backgrounds it was behind
@@ -277,12 +391,34 @@ var CopyManager = class CopyManager {
             windowActor._blurCinnamonCopyRect = rect;
       }
       this._backgrounds.forEach( (background) => {
+         if (this._redrawn.has(background) || !this._isBehind(origin, path, background))
+            return;
          const [x, y, width, height] = Geometry.getBackgroundClip(background);
          const overlaps = (r) => r && Geometry.rectOverlap(r[0] - SHADOW_REACH, r[1] - SHADOW_REACH, r[2] + SHADOW_REACH, r[3] + SHADOW_REACH,
                                                       x, y, x + width, y + height);
          if (!rect || overlaps(rect) || overlaps(oldRect))
             this._redraw(background);
       });
+   }
+
+   // Whether origin, in global.window_group, is drawn before background. For path see _onQueueRedraw().
+   _isBehind(origin, path, background) {
+      // Find the closest actor that has both in it
+      let child = background;
+      let parent = child.get_parent();
+      while (parent && !path.has(parent)) {
+         child = parent;
+         parent = child.get_parent();
+      }
+      if (!parent)
+         return true;   // Not in the group, so above all of it
+      if (parent === origin)
+         return !(origin instanceof Meta.WindowActor);   // The window that background is in, or a group of actors
+      const originChild = path.get(parent);
+      let sibling = child.get_previous_sibling();
+      while (sibling && sibling !== originChild)
+         sibling = sibling.get_previous_sibling();
+      return !!sibling;
    }
 
    // Where actor is drawn on the stage, as [x1, y1, x2, y2], or null when that isn't known.
@@ -299,8 +435,10 @@ var CopyManager = class CopyManager {
 
    _redraw(background) {
       const viewport = background._blurCinnamonViewport;
-      if (viewport && viewport.is_mapped())
+      if (viewport && viewport.is_mapped() && !this._redrawn.has(background)) {
+         this._redrawn.add(background);
          viewport.queue_redraw();
+      }
    }
 
    _redrawIfAdded(background) {
@@ -324,6 +462,10 @@ var CopyManager = class CopyManager {
       }
       this._backgrounds.push(background);
       background._blurCinnamonDesktopOnly = desktopOnly;
+      // What is behind it can have changed while it wasn't shown (minimized, on another workspace)
+      const viewport = background._blurCinnamonViewport;
+      if (viewport)
+         background._blurCinnamonCopy.mappedId = viewport.connect("notify::mapped", () => this._redraw(background));
       this._redraw(background);
       debugMsg( `Added a background with a copy, currently have ${this._backgrounds.length}` );
    }
@@ -333,6 +475,11 @@ var CopyManager = class CopyManager {
       if (idx === -1)
          return;
       this._backgrounds.splice(idx, 1);
+      this._redrawn.delete(background);
+      const copy = background._blurCinnamonCopy;
+      if (copy.mappedId && background._blurCinnamonViewport)
+         background._blurCinnamonViewport.disconnect(copy.mappedId);
+      copy.mappedId = 0;
       delete background._blurCinnamonDesktopOnly;
       releaseCopy(background);
       debugMsg( `Removed a background with a copy, currently have ${this._backgrounds.length}` );
@@ -360,6 +507,7 @@ var CopyManager = class CopyManager {
    updateArtifactMitigation(enabled) {}
 
    destroy() {
+      global.stage.disconnect(this._beforeUpdateId);
       Main.uiGroup.disconnect(this._uiRedrawId);
       this._windowGroup.disconnect(this._queueRedrawId);
       for (const background of [...this._backgrounds])
