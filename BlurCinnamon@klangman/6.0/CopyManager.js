@@ -280,6 +280,10 @@ const SHADOW_REACH = 40;
 // is only painted again for what is below it: otherwise it would do that for itself, without end. A change below a
 // stack of blurred windows goes up through all of them this way, in the same frame.
 //
+// The exception is a window above a background that moves, or that changes in another way that can uncover what is
+// below it. Muffin doesn't paint what is hidden by an opaque window, so there a copy has whatever was in the framebuffer
+// before, which must not stay in it once that part can be seen.
+//
 // Other extensions can draw right above that group and still below the backgrounds. Burn-My-Windows does for the effects
 // that need more room than the window has (see the comment on it in CloneManager.js). So the same goes for the actors in
 // Main.uiGroup between global.window_group and backgroundParent, the one that the backgrounds are in.
@@ -385,13 +389,18 @@ var CopyManager = class CopyManager {
       const rect = this._getRect(windowActor || origin);
       // A window that moves away has to disappear from the backgrounds it was behind
       let oldRect = null;
-      if (windowActor) {
-         oldRect = windowActor._blurCinnamonCopyRect;
-         if (rect)
-            windowActor._blurCinnamonCopyRect = rect;
+      let uncovers = false;   // Whether this can change which part of the backgrounds below the window is hidden by it
+      if (windowActor && rect) {
+         const old = windowActor._blurCinnamonCopyState;
+         // Muffin paints what is below a translucent window, and below one with an effect
+         const state = [...rect, windowActor.opacity, windowActor.meta_window ? windowActor.meta_window.opacity : 255,
+                        windowActor.has_effects()].join();
+         oldRect = old ? old.rect : null;
+         uncovers = !old || old.state !== state;
+         windowActor._blurCinnamonCopyState = { rect, state };
       }
       this._backgrounds.forEach( (background) => {
-         if (this._redrawn.has(background) || !this._isBehind(origin, path, background))
+         if (this._redrawn.has(background) || !(uncovers || this._isBehind(origin, path, background)))
             return;
          const [x, y, width, height] = Geometry.getBackgroundClip(background);
          const overlaps = (r) => r && Geometry.rectOverlap(r[0] - SHADOW_REACH, r[1] - SHADOW_REACH, r[2] + SHADOW_REACH, r[3] + SHADOW_REACH,
@@ -512,6 +521,6 @@ var CopyManager = class CopyManager {
       this._windowGroup.disconnect(this._queueRedrawId);
       for (const background of [...this._backgrounds])
          this.removeBackground(background);
-      global.get_window_actors().forEach( (actor) => { delete actor._blurCinnamonCopyRect; } );
+      global.get_window_actors().forEach( (actor) => { delete actor._blurCinnamonCopyState; } );
    }
 };

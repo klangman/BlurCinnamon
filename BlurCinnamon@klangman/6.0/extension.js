@@ -6343,6 +6343,8 @@ class BlurDesklets extends BlurBase {
       // Draw the desklet blur on Desktop Cube's faces (see createDeskletBlur())
       this._cubeNotifier = Utils.getCubeNotifier();
       this._cubeNotifier.deskletBlurProvider = this;
+      this._cubeStartingId = this._cubeNotifier.connect("cube-starting", () => this._pauseCopies(true));
+      this._cubeFinishedId = this._cubeNotifier.connect("cube-finished", () => this._pauseCopies(false));
 
       this.original_createDesklets = DeskletManager._createDesklets;
       DeskletManager._createDesklets = this._createDesklets;
@@ -6390,6 +6392,22 @@ class BlurDesklets extends BlurBase {
 
    _supportsDynamicBlur() {
       return true;
+   }
+
+   _supportsCopySource() {
+      return true;
+   }
+
+   // While Desktop Cube is shown, a desklet's copy can't be renewed, and any part of it that was hidden by a window has
+   // no usable content. Show the wallpaper instead, like the panels do (see BlurPanels._onCubeStarting()).
+   _pauseCopies(paused) {
+      DeskletManager.getDefinitions().forEach( ({desklet}) => {
+         const background = desklet ? desklet._blurCinnamonBackground : null;
+         if (background && background._blurCinnamonCopy) {
+            this._setCopyPaused(background, paused);
+            this._refreshDynamicEffectNow(background);
+         }
+      });
    }
 
    // Monkey patched function to raise the desklets
@@ -6702,8 +6720,12 @@ class BlurDesklets extends BlurBase {
       DeskletManager.DeskletContainer.prototype.raise = this.origianl_raise;
       DeskletManager.DeskletContainer.prototype.lower = this.origianl_lower;
 
-      if (this._cubeNotifier && this._cubeNotifier.deskletBlurProvider === this)
-         this._cubeNotifier.deskletBlurProvider = null;
+      if (this._cubeNotifier) {
+         this._cubeNotifier.disconnect(this._cubeStartingId);
+         this._cubeNotifier.disconnect(this._cubeFinishedId);
+         if (this._cubeNotifier.deskletBlurProvider === this)
+            this._cubeNotifier.deskletBlurProvider = null;
+      }
       this._cubeNotifier = null;
 
       if (blurDeskletsThis === this) blurDeskletsThis = null;
