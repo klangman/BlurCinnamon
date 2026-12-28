@@ -103,6 +103,7 @@ const EffectPool = importLocal("effect_base");
 const Utils = importLocal("utils");
 const Geometry = importLocal("geometry");
 const CloneManager = importLocal("CloneManager");
+const CopyManager = importLocal("CopyManager");
 
 const debugMsg = Utils.debugMsg;
 
@@ -164,36 +165,56 @@ function getBackgroundParent() {
 
 // Muffin can lose the layout that getBackgroundParent() is waiting for: a relayout that starts inside another one
 // drops any queued actor that is still being laid out itself (see _clutter_stage_maybe_relayout()). Our parent then
-// counts as already queued, so nothing in it can queue a layout any more and the blurs in it are drawn where they
-// were, until something else lays out the parent's own parent. Seen when the UI scale changes. The likely trigger is
-// our window clones: laying one out reads its source's allocation, which starts such a relayout when the source is
-// waiting for a layout too. So look a moment after the last clip update, when the layout should be long done, and
-// if it is still missing have the parent's parent do it.
-const LAYOUT_CHECK_DELAY_MS = 250;
-const LAYOUT_CHECK_MAX_TRIES = 4;
-let layoutCheckId = 0;
+// counts as already queued, so nothing in it can queue a layout any more. The blurs in it are drawn where they were,
+// and Expo, which is in it too, has no windows, until something else lays out the parent's own parent. Seen when the
+// UI scale changes and when Expo opens. The likely trigger is a clone of a window: laying one out reads its source's
+// allocation, which starts such a relayout when the source is waiting for a layout too.
+//
+// The way out is to have the parent's parent do the layout. These run for every frame, so keep them cheap.
+const MAX_LOST_LAYOUTS = 20;   // In a row, in case that layout is lost every time: don't keep the stage busy forever
+const LAYOUT_TRIES = 3;
+let layoutWatchIds = [];
+let lostLayouts = 0;
 
-function queueLayoutCheck(tries = LAYOUT_CHECK_MAX_TRIES) {
-   cancelLayoutCheck();
-   layoutCheckId = Mainloop.timeout_add(LAYOUT_CHECK_DELAY_MS, () => {
-      layoutCheckId = 0;
-      const parent = getBackgroundParent();
-      if (parent.is_mapped() && !parent.has_allocation()) {
-         debugMsg( "The layout of the backgrounds' parent was lost, queuing it again" );
-         parent.get_parent().queue_relayout();
-         // That layout can be lost the same way
-         if (tries > 1)
-            queueLayoutCheck(tries - 1);
-      }
-      return false;
-   });
+// On "before-update", which comes right before the layout and the painting of a frame: do that layout now, and repeat
+// it if our parent's was lost in it or before it, so that the frame isn't painted without it.
+function layOutBackgroundParent() {
+   const parent = getBackgroundParent();
+   if (parent.has_allocation() || !parent.is_mapped())
+      return;
+   parent.get_allocation_box();   // Runs the layouts that are queued
+   for (let i = 0 ; i < LAYOUT_TRIES && !parent.has_allocation() ; i++) {
+      debugMsg( "The layout of the backgrounds' parent was lost, repeating it" );
+      parent.get_parent().queue_relayout();
+      parent.get_allocation_box();
+   }
 }
 
-function cancelLayoutCheck() {
-   if (layoutCheckId) {
-      Mainloop.source_remove(layoutCheckId);
-      layoutCheckId = 0;
+// On "after-paint": if the layout is missing now, it was lost after all. All that is left is to have it for the next frame.
+function checkBackgroundParentLayout() {
+   const parent = getBackgroundParent();
+   if (parent.has_allocation() || !parent.is_mapped()) {
+      lostLayouts = 0;
+      return;
    }
+   lostLayouts++;
+   if (lostLayouts <= MAX_LOST_LAYOUTS) {
+      debugMsg( "The layout of the backgrounds' parent was lost, queuing it again" );
+      parent.get_parent().queue_relayout();
+   }
+}
+
+function startLayoutWatch() {
+   if (layoutWatchIds.length === 0) {
+      layoutWatchIds = [ global.stage.connect("before-update", layOutBackgroundParent),
+                         global.stage.connect("after-paint", checkBackgroundParentLayout) ];
+   }
+}
+
+function stopLayoutWatch() {
+   layoutWatchIds.forEach( (id) => global.stage.disconnect(id) );
+   layoutWatchIds = [];
+   lostLayouts = 0;
 }
 
 // Inline style BlurPanels appends to a panel's own inline style so the theme background doesn't hide the blurred background
@@ -252,7 +273,7 @@ let blurOSD;
 let blurFocusEffect;
 let metaData;
 
-let dynamicManager = null;   // What builds the Dynamic blurs, see createDynamicManager()
+let dynamicManagers = {};   // What builds the Dynamic blurs: a manager for each DynamicBlurSource in use
 let wallpaperTracker = null;
 let screenSizeTracker = null;
 
@@ -285,17 +306,25 @@ const BlurType = {
 // Where a Dynamic blur gets what is behind it from (the "dynamic-blur-source" setting)
 const DynamicBlurSource = {
    Clone: "clone",   // Clones of the windows below it, see CloneManager.js
-   Copy: "copy",     // A copy of what is already drawn there. Not implemented yet, so it uses Clone
+   Copy: "copy",     // A copy of what is already drawn there, see CopyManager.js. The components that don't
+                     // support that yet use Clone (see BlurBase._supportsCopySource())
 }
 
-// Create the manager for the dynamic blur source in use. The managers all have the methods that CloneManager has.
-function createDynamicManager() {
-   switch (settings.dynamicBlurSource) {
-      case DynamicBlurSource.Copy:
-      case DynamicBlurSource.Clone:
-      default:
-         return new CloneManager.CloneManager(settings.windowArtifactMitigation);
-   }
+// The managers all have the methods that CloneManager has
+function createDynamicManager(source) {
+   if (source === DynamicBlurSource.Copy)
+      return new CopyManager.CopyManager(getBackgroundParent());
+   return new CloneManager.CloneManager(settings.windowArtifactMitigation);
+}
+
+// The source that background was made for. Only _createBackgroundAndEffects() makes ones that use a copy.
+function getDynamicSource(background) {
+   return background._blurCinnamonDynamicSource || DynamicBlurSource.Clone;
+}
+
+// The manager for the source that background was made for, or null when nothing uses that source
+function getDynamicManager(background) {
+   return dynamicManagers[getDynamicSource(background)] || null;
 }
 
 // True for any of the "Dynamic" blur types
@@ -707,8 +736,7 @@ class WallpaperTracker {
          this._windows.forEach( (metaWindow) => this._addClone(background, metaWindow) );
       }
       // If this background was already dynamic, drop CloneManager's own csd-background clone
-      if (dynamicManager)
-         dynamicManager.dropWallpaperClones(background);
+      getDynamicManager(background)?.dropWallpaperClones(background);
       debugMsg( `Added wallpaper clone(s) to background "${background._blurCinnamonName}", ${this._backgrounds.length} wallpaper backgrounds` );
    }
 
@@ -786,8 +814,7 @@ class WallpaperTracker {
       if (loopBackgrounds) {
          Utils.logCloneLoop(background, metaWindow, loopBackgrounds);
          // Let the backgrounds on the loop rebuild their clones from the current stacking order
-         if (dynamicManager)
-            [...loopBackgrounds, background].forEach( (bg) => dynamicManager.refreshBackground(bg) );
+         [...loopBackgrounds, background].forEach( (bg) => getDynamicManager(bg)?.refreshBackground(bg) );
          return;
       }
       let rect = metaWindow.get_buffer_rect();
@@ -1077,6 +1104,11 @@ class BlurBase {
       return false;
    }
 
+   // Whether this component's Dynamic blurs can use DynamicBlurSource.Copy
+   _supportsCopySource() {
+      return false;
+   }
+
    _getUniqueSettings() {
       log( "Error: Blur effect class does not implement _getUniqueSettings()!" );
    }
@@ -1098,57 +1130,67 @@ class BlurBase {
    }
 
    _isDynamicEffectActive(background) {
-      if (dynamicManager) {
-         return dynamicManager.isDynamicEffectActive(background);
-      }
-      return false;
+      return !!getDynamicManager(background)?.isDynamicEffectActive(background);
    }
 
    _createDynamicEffect(background, owner=null, desktopOnly=false) {
-      if (!dynamicManager) {
-         dynamicManager = createDynamicManager();
-      }
-      dynamicManager.addBackground(background, owner, desktopOnly);
+      const source = getDynamicSource(background);
+      if (!dynamicManagers[source])
+         dynamicManagers[source] = createDynamicManager(source);
+      dynamicManagers[source].addBackground(background, owner, desktopOnly);
    }
 
    _destroyDynamicEffect(background) {
-      if (dynamicManager) {
-         dynamicManager.removeBackground(background);
-         if (dynamicManager.getBackgroundCount() === 0) {
-            dynamicManager.destroy();
-            dynamicManager = null;
+      const manager = getDynamicManager(background);
+      if (manager) {
+         manager.removeBackground(background);
+         if (manager.getBackgroundCount() === 0) {
+            manager.destroy();
+            delete dynamicManagers[getDynamicSource(background)];
          }
       }
    }
 
    _refreshDynamicEffectNow(background) {
-      if (dynamicManager) {
-         dynamicManager.refreshBackgroundNow(background);
-      }
+      getDynamicManager(background)?.refreshBackgroundNow(background);
    }
 
    _cancelPendingDynamicRefresh(background) {
-      if (dynamicManager) {
-         dynamicManager.cancelPendingRefresh(background);
-      }
+      getDynamicManager(background)?.cancelPendingRefresh(background);
    }
 
    _flushPendingDynamicRefresh(background) {
-      if (dynamicManager) {
-         dynamicManager.flushPendingRefresh(background);
+      getDynamicManager(background)?.flushPendingRefresh(background);
+   }
+
+   // While paused, a background that shows a copy of what is drawn behind it (see CopyManager.js) shows the wallpaper
+   // instead. For when there is nothing to copy, because the windows and the wallpaper are hidden. Does nothing for
+   // other backgrounds.
+   _setCopyPaused(background, paused) {
+      const copy = background._blurCinnamonCopy;
+      if (!copy || copy.paused === paused)
+         return;
+      copy.paused = paused;
+      if (Meta.is_wayland_compositor()) {
+         if (paused)
+            addStaticWallpaper(background);
+         else
+            removeStaticWallpaper(background);
+      } else if (paused) {
+         background._blurCinnamonPausedWallpaper = Meta.X11BackgroundActor.new_for_display(global.display);
+         background._blurCinnamonGroup.insert_child_at_index(background._blurCinnamonPausedWallpaper, 0);
+      } else {
+         background._blurCinnamonPausedWallpaper.destroy();
+         delete background._blurCinnamonPausedWallpaper;
       }
    }
 
    _raiseDeskletDynamicBackground(background) {
-      if (dynamicManager) {
-         dynamicManager.raiseDeskletBackground(background);
-      }
+      getDynamicManager(background)?.raiseDeskletBackground(background);
    }
 
    _lowerDeskletDynamicBackground(background) {
-      if (dynamicManager) {
-         dynamicManager.lowerDeskletBackground(background);
-      }
+      getDynamicManager(background)?.lowerDeskletBackground(background);
    }
 
    // useViewport: instead of attaching the corner/blur/desaturate effects to background itself,
@@ -1195,8 +1237,12 @@ class BlurBase {
       if (!isLiquidGlassViewport && (cornerRadius > 0 || useViewport))
          cornerEffect = this._aquireCornerEffect(Math.max(0, cornerRadius), top, bottom);
 
+      // The copy has everything that is behind the background, so that needs no wallpaper of its own
+      const useCopy = settings.dynamicBlurSource === DynamicBlurSource.Copy && useViewport && isDynamicBlurType(blurType) &&
+                      this._supportsCopySource() && CopyManager.isSupported();
+
       // Create the background actor where the effects will be applied
-      if (!Meta.is_wayland_compositor() && blurType !== BlurType.Transparent) {
+      if (!Meta.is_wayland_compositor() && blurType !== BlurType.Transparent && !useCopy) {
          background = Meta.X11BackgroundActor.new_for_display(global.display);
       } else {
          background = new Clutter.Actor({width: global.stage.width, height: global.stage.height});
@@ -1232,9 +1278,11 @@ class BlurBase {
       });
       background._blurCinnamonDimmer = dimmer;
       background._blurCinnamonGroup = group;
+      background._blurCinnamonDynamicSource = useCopy ? DynamicBlurSource.Copy : DynamicBlurSource.Clone;
+      const captureEffect = useCopy ? CopyManager.attachCopy(background) : null;
 
       // Wayland has no X11BackgroundActor, so clone csd-background's wallpaper window instead
-      if (Meta.is_wayland_compositor() && blurType !== BlurType.Transparent)
+      if (Meta.is_wayland_compositor() && blurType !== BlurType.Transparent && !useCopy)
          addStaticWallpaper(background);
 
       let effectTarget = background;
@@ -1265,7 +1313,10 @@ class BlurBase {
 
       // Attach the effects. The cornerEffect needs to be first or else the blur effect will spill
       // over the corner effect clip bounds. All three always go on the same actor (effectTarget) -
-      // background when unwrapped, viewport when useViewport.
+      // background when unwrapped, viewport when useViewport. The effect that makes the copy goes before
+      // all of them, see CaptureEffect.
+      if (captureEffect)
+         effectTarget.add_effect_with_name( CopyManager.CAPTURE_EFFECT_NAME, captureEffect );
       if (cornerEffect)
          effectTarget.add_effect_with_name( Geometry.CORNER_EFFECT_NAME, cornerEffect );
       if (desatEffect)
@@ -1629,13 +1680,13 @@ class BlurBase {
          // Geometry and masks still update above even when the required window region is unchanged.
          const dynamicClip = Geometry.getBackgroundClip(background);
          if (dynamicClip.some((value, index) => value !== previousDynamicClip[index]))
-            dynamicManager.backgroundClipChanged(background);
+            getDynamicManager(background).backgroundClipChanged(background);
       }
-      queueLayoutCheck();
    }
 
    _needsBackgroundRebuild(background, blurType, wantsViewport) {
       const changesBackgroundKind = !Meta.is_wayland_compositor() &&
+         getDynamicSource(background) !== DynamicBlurSource.Copy &&
          ((background instanceof Meta.X11BackgroundActor) !== (blurType !== BlurType.Transparent));
       const changesDirectKawase = !wantsViewport && !background._blurCinnamonViewport &&
          staticBlurType(blurType) === BlurType.DualKawase &&
@@ -2352,6 +2403,10 @@ class BlurPanels extends BlurBase {
       return true;
    }
 
+   _supportsCopySource() {
+      return true;
+   }
+
    setupMaximizeMonitoring() {
       if (settings.noPanelEffectsMaximized) {
          // Connect to events so we can know if there is a maximized window
@@ -3050,6 +3105,7 @@ class BlurPanels extends BlurBase {
             return;
          this._cubeDesktopOnly.set(background, background._blurCinnamonDesktopOnly);
          background._blurCinnamonDesktopOnly = true;
+         this._setCopyPaused(background, true);   // The cube hides the window group, so a copy would be black
          this._refreshDynamicEffectNow(background);
       });
    }
@@ -3061,6 +3117,7 @@ class BlurPanels extends BlurBase {
          if (!this._isDynamicEffectActive(background))
             return;
          background._blurCinnamonDesktopOnly = desktopOnly;
+         this._setCopyPaused(background, false);
          this._refreshDynamicEffectNow(background);
       });
       this._cubeDesktopOnly = null;
@@ -5657,8 +5714,9 @@ class BlurApplications extends BlurBase {
                data.background.set_clip( x, y, width, height );
             }
          }
-         if (dynamicManager)
-            fromLater ? dynamicManager.backgroundClipChangedNow(data.background) : dynamicManager.backgroundClipChanged(data.background);
+         const manager = getDynamicManager(data.background);
+         if (manager)
+            fromLater ? manager.backgroundClipChangedNow(data.background) : manager.backgroundClipChanged(data.background);
       }
    }
 
@@ -6007,8 +6065,7 @@ class BlurApplications extends BlurBase {
                log( `setClip using background: ${result.x}, ${result.y}, ${result.width}, ${result.height}` );
                data.background.set_clip( result.x, result.y, result.width, result.height );
             }
-            if (dynamicManager)
-               dynamicManager.backgroundClipChanged(data.background);
+            getDynamicManager(data.background)?.backgroundClipChanged(data.background);
          }
          /*
          let command = `xprop -id ${xid} _PLANK_BACKGROUND_BLUR_REGION`;
@@ -6045,8 +6102,7 @@ class BlurApplications extends BlurBase {
                         log( `setClip using background: ${x}, ${y}, ${width}, ${height}` );
                         data.background.set_clip( x, y, width, height );
                      }
-                     if (dynamicManager)
-                        dynamicManager.backgroundClipChanged(data.background);
+                     getDynamicManager(data.background)?.backgroundClipChanged(data.background);
                   }
                }
             }
@@ -6856,7 +6912,7 @@ function updateWindowEffects() {
 }
 
 // The backgrounds are made for the dynamic blur source in use, so recreate every component that can have a
-// Dynamic one. All of them are destroyed first, since the manager is only replaced once it has no backgrounds left.
+// Dynamic one. All of them are destroyed first, so that no manager should be left by then.
 function dynamicBlurSourceChanged() {
    const components = [
       [BlurOSD,             blurOSD,             (value) => { blurOSD = value; }],
@@ -6873,18 +6929,16 @@ function dynamicBlurSourceChanged() {
       instance.destroy();
       set(null);
    });
-   if (dynamicManager) {
-      log( `BlurCinnamon: ${dynamicManager.getBackgroundCount()} dynamic background(s) left after destroying all components` );
-      dynamicManager.destroy();
-      dynamicManager = null;
+   for (const [source, manager] of Object.entries(dynamicManagers)) {
+      log( `BlurCinnamon: ${manager.getBackgroundCount()} dynamic background(s) left after destroying all components` );
+      manager.destroy();
+      delete dynamicManagers[source];
    }
    components.forEach( ([Component, , set]) => set(new Component()) );
 }
 
 function updateArtifactMitigation() {
-   if (dynamicManager) {
-      dynamicManager.updateArtifactMitigation(settings.windowArtifactMitigation);
-   }
+   Object.values(dynamicManagers).forEach( (manager) => manager.updateArtifactMitigation(settings.windowArtifactMitigation) );
 }
 
 function updatePopupEffects() {
@@ -7195,6 +7249,7 @@ function init(extensionMeta) {
 
 function enable() {
    settings = new BlurSettings(metaData.uuid);
+   startLayoutWatch();
 
    // Save the version number to the settings so that the About page can read it (is there a better way?)
    settings.settings.setValue("ext-version", metaData.version);
@@ -7378,7 +7433,7 @@ function disable() {
    // All components have released their effects into the pools by now
    BlurBase.drainEffectPools();
    Utils.cancelFramebufferGC();
-   cancelLayoutCheck();
+   stopLayoutWatch();
 
    // If disabled was called to remove the extension entirely rather than a reload
    // we can reset the "new-install" value so that if the user adds the extension
