@@ -1719,6 +1719,7 @@ class BlurBase {
    _destroyBackgroundAndViewport(background, parent=null) {
       let viewport = background._blurCinnamonViewport;
       this._destroyDynamicEffect(background);   // Does nothing when the caller already did
+      CopyManager.releaseCopy(background);
       BlurBase.prototype.destroy.call(this, background);
       if (viewport) {
          let viewportParent = parent || viewport.get_parent();
@@ -1861,6 +1862,10 @@ class BlurOSD extends BlurBase {
    }
 
    _supportsDynamicBlur() {
+      return true;
+   }
+
+   _supportsCopySource() {
       return true;
    }
 
@@ -2248,6 +2253,10 @@ class BlurClassicSwitcher extends BlurBase {
    }
 
    _supportsDynamicBlur() {
+      return true;
+   }
+
+   _supportsCopySource() {
       return true;
    }
 
@@ -2963,6 +2972,9 @@ class BlurPanels extends BlurBase {
       let useViewport = this._wantsViewport(blurType);
       let background = this._createBackgroundAndEffects(opacity, blendColor, blurType, radius, saturation, grain, getBackgroundParent(), cornerRadius, topRadius!==0, bottomRadius!==0, useViewport);
       background._blurCinnamonName = "Panel";
+      // The panel comes back in the same place after Expo and Overview, so it can show the copy from before then
+      if (background._blurCinnamonCopy)
+         background._blurCinnamonCopy.keepWithoutWindows = true;
       blurredPanel.background = background;
       blurredPanel.viewport = background._blurCinnamonViewport;
       if (blurredPanel.viewport) blurredPanel.viewport._blurCinnamonName = "Panel";
@@ -3372,6 +3384,10 @@ class BlurPopupMenus extends BlurBase {
    }
 
    _supportsDynamicBlur() {
+      return true;
+   }
+
+   _supportsCopySource() {
       return true;
    }
 
@@ -4390,6 +4406,10 @@ class BlurNotifications extends BlurBase {
       return true;
    }
 
+   _supportsCopySource() {
+      return true;
+   }
+
    _getUniqueSettings() {
       return [settings.notificationOpacity, settings.notificationBlendColor, settings.notificationBlurType, settings.notificationRadius, settings.notificationSaturation, settings.notificationGrain];
    }
@@ -4896,6 +4916,10 @@ class BlurTooltips extends BlurBase {
    }
 
    _supportsDynamicBlur() {
+      return true;
+   }
+
+   _supportsCopySource() {
       return true;
    }
 
@@ -7433,6 +7457,7 @@ function disable() {
    // All components have released their effects into the pools by now
    BlurBase.drainEffectPools();
    Utils.cancelFramebufferGC();
+   CopyManager.dropSpareBuffers();
    stopLayoutWatch();
 
    // If disabled was called to remove the extension entirely rather than a reload

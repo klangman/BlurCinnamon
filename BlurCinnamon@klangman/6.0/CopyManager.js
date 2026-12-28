@@ -40,15 +40,65 @@ function isSupported() {
 // The view that actor is drawn on, as {fb, layout, scale}: a point (x, y) of the stage is at
 // ((x - layout.x) * scale, (y - layout.y) * scale) in its framebuffer. That is also the framebuffer to copy from when
 // something above actor in the scene is painted into an offscreen one, which doesn't have what is behind it.
-function getSourceView(actor, paintContext) {
-   let view = HAS_STAGE_VIEWS ? actor.peek_stage_views()[0] : null;
-   if (!view)
+function getSourceView(actor, paintContext, x, y) {
+   if (!HAS_STAGE_VIEWS)
       return { fb: paintContext.get_framebuffer(), layout: {x: 0, y: 0}, scale: 1 };
+   let view = actor.peek_stage_views()[0];
+   // An actor that has only just been shown may not know its views yet: look for the one that has the point (x, y)
+   if (!view) {
+      view = global.stage.peek_stage_views().find( ({layout}) => x >= layout.x && x < layout.x + layout.width &&
+                                                                 y >= layout.y && y < layout.y + layout.height );
+      if (!view)
+         return null;
+   }
    // Not get_layout(): it has no annotations, so it can't return anything to JS
    return { fb: view.get_framebuffer(), layout: view.layout, scale: view.get_scale() };
 }
 
-// Copies what is behind the viewport it is on, into copy.texture (see attachCopy()). It draws nothing itself.
+// What a copy is made into: {texture, offscreen, pipeline, width, height}. Tooltips, menus and the like come and go all
+// the time in all sizes, and a texture that isn't used any more stays in VRAM until the garbage collector frees its JS
+// wrapper. So they are larger than needed, for the next size, and kept for the next background when they are released.
+const BUFFER_STEP = 128;
+const MAX_SPARE_BUFFERS = 3;
+let spareBuffers = [];
+
+function roundUp(size) {
+   return Math.ceil(size / BUFFER_STEP) * BUFFER_STEP;
+}
+
+// Whether a buffer has room for width x height without being far larger than that
+function bufferFits(buffer, width, height) {
+   return buffer.width >= width && buffer.height >= height &&
+          buffer.width * buffer.height <= 4 * roundUp(width) * roundUp(height);
+}
+
+function acquireBuffer(width, height, context) {
+   const idx = spareBuffers.findIndex( (spare) => bufferFits(spare, width, height) );
+   if (idx !== -1)
+      return spareBuffers.splice(idx, 1)[0];
+   const buffer = { width: roundUp(width), height: roundUp(height) };
+   buffer.texture = newTexture(buffer.width, buffer.height, Cogl.TextureFlags.NO_SLICING | Cogl.TextureFlags.NO_AUTO_MIPMAP, TEXTURE_FORMAT);
+   buffer.offscreen = Cogl.Offscreen.new_with_texture(buffer.texture);
+   buffer.offscreen.allocate();
+   buffer.pipeline = Cogl.Pipeline.new(context);
+   buffer.pipeline.set_layer_texture(0, buffer.texture);
+   return buffer;
+}
+
+function releaseBuffer(buffer) {
+   spareBuffers.push(buffer);
+   if (spareBuffers.length > MAX_SPARE_BUFFERS) {
+      spareBuffers.shift();
+      Utils.scheduleFramebufferGC();
+   }
+}
+
+// For when the extension is disabled
+function dropSpareBuffers() {
+   spareBuffers = [];
+}
+
+// Copies what is behind the viewport it is on, into copy.buffer (see attachCopy()). It draws nothing itself.
 //
 // This has to be the first effect of the viewport, before the corner effect. The others are offscreen effects: once
 // the first of those paints, the current framebuffer is its own, and the copy would have to be drawn into that.
@@ -64,9 +114,9 @@ const CaptureEffect = GObject.registerClass({
       const actor = this.get_actor();
       const copy = this.copy;
       // Keep the last copy when what belongs behind the viewport isn't drawn there now: when it is painted through a
-      // clone, or while the windows are hidden (Expo, Overview)
+      // clone or, for one that stays in place meanwhile, while the windows are hidden (Expo, Overview)
       if (copy && !copy.failed && !copy.paused && (flags & Clutter.EffectPaintFlags.ACTOR_DIRTY) &&
-          !actor.is_in_clone_paint() && global.window_group.visible) {
+          !actor.is_in_clone_paint() && (global.window_group.visible || !copy.keepWithoutWindows)) {
          try {
             this._capture(actor, copy, paintContext);
          } catch (e) {
@@ -82,22 +132,30 @@ const CaptureEffect = GObject.registerClass({
       const [width, height] = actor.get_transformed_size();
       if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0)
          return;
-      const {fb, layout, scale} = getSourceView(actor, paintContext);
-      const textureWidth = Math.ceil(width * scale);
-      const textureHeight = Math.ceil(height * scale);
-      if (!copy.texture || copy.textureWidth !== textureWidth || copy.textureHeight !== textureHeight)
-         allocateTexture(copy, textureWidth, textureHeight, fb.get_context());
+      const view = getSourceView(actor, paintContext, x + width / 2, y + height / 2);
+      if (!view)
+         return;
+      const {fb, layout, scale} = view;
+      const copyWidth = Math.ceil(width * scale);
+      const copyHeight = Math.ceil(height * scale);
+      if (copy.buffer && !bufferFits(copy.buffer, copyWidth, copyHeight)) {
+         releaseBuffer(copy.buffer);
+         copy.buffer = null;
+      }
+      if (!copy.buffer)
+         copy.buffer = acquireBuffer(copyWidth, copyHeight, fb.get_context());
 
       // Only what is inside the framebuffer can be copied
       const left = Math.round((x - layout.x) * scale);
       const top = Math.round((y - layout.y) * scale);
       const x1 = Math.max(0, left), y1 = Math.max(0, top);
-      const x2 = Math.min(fb.get_width(), left + textureWidth);
-      const y2 = Math.min(fb.get_height(), top + textureHeight);
+      const x2 = Math.min(fb.get_width(), left + copyWidth);
+      const y2 = Math.min(fb.get_height(), top + copyHeight);
       if (x2 <= x1 || y2 <= y1)
          return;
-      blitFramebuffer(fb, copy.offscreen, x1, y1, x1 - left, y1 - top, x2 - x1, y2 - y1);
-      copy.rect = [x, y, x + textureWidth / scale, y + textureHeight / scale];
+      blitFramebuffer(fb, copy.buffer.offscreen, x1, y1, x1 - left, y1 - top, x2 - x1, y2 - y1);
+      copy.rect = [x, y, x + copyWidth / scale, y + copyHeight / scale,
+                   0, 0, copyWidth / copy.buffer.width, copyHeight / copy.buffer.height];
    }
 });
 
@@ -108,33 +166,19 @@ const DrawCopyEffect = GObject.registerClass({
    vfunc_paint(paintContext, flags) {
       const copy = this.copy;
       if (copy && copy.rect && !copy.paused)
-         paintContext.get_framebuffer().draw_textured_rectangle(copy.pipeline, ...copy.rect, 0, 0, 1, 1);
+         paintContext.get_framebuffer().draw_textured_rectangle(copy.buffer.pipeline, ...copy.rect);
       this.get_actor().continue_paint(paintContext);
    }
 });
 
-function allocateTexture(copy, width, height, context) {
-   const replaced = !!copy.texture;
-   copy.texture = newTexture(width, height, Cogl.TextureFlags.NO_SLICING | Cogl.TextureFlags.NO_AUTO_MIPMAP, TEXTURE_FORMAT);
-   copy.offscreen = Cogl.Offscreen.new_with_texture(copy.texture);
-   copy.offscreen.allocate();
-   copy.textureWidth = width;
-   copy.textureHeight = height;
-   if (!copy.pipeline)
-      copy.pipeline = Cogl.Pipeline.new(context);
-   copy.pipeline.set_layer_texture(0, copy.texture);
-   // The old texture, and the framebuffers of the effects that had the old size, stay in VRAM until the garbage
-   // collector frees their JS wrappers
-   if (replaced)
-      Utils.scheduleFramebufferGC();
-}
-
 // Make background, a new one made for a viewport, show a copy of what is behind it at the bottom of its group.
 // Returns the effect to add to the viewport before any other effect.
 function attachCopy(background) {
-   // rect: where the texture belongs on the stage, as [x1, y1, x2, y2]. failed: copying threw an error.
-   // paused: neither copy nor draw it, see BlurBase._setCopyPaused().
-   const copy = { texture: null, offscreen: null, pipeline: null, textureWidth: 0, textureHeight: 0, rect: null, failed: false, paused: false };
+   // buffer: what the copy is in, see acquireBuffer(). rect: where it belongs on the stage and where it is in the
+   // buffer's texture, as [x1, y1, x2, y2, u1, v1, u2, v2], or null when there is no copy. failed: copying threw an
+   // error. paused: neither copy nor draw it, see BlurBase._setCopyPaused(). keepWithoutWindows: don't make a new copy
+   // while the windows are hidden.
+   const copy = { buffer: null, rect: null, failed: false, paused: false, keepWithoutWindows: false };
    const group = background._blurCinnamonGroup;
    const actor = new Clutter.Actor({ reactive: false, width: group.width, height: group.height });
    const drawEffect = new DrawCopyEffect();
@@ -145,6 +189,16 @@ function attachCopy(background) {
    const captureEffect = new CaptureEffect();
    captureEffect.copy = copy;
    return captureEffect;
+}
+
+// Drop the copy that background has, if any. It gets a new one when its viewport is painted again.
+function releaseCopy(background) {
+   const copy = background._blurCinnamonCopy;
+   if (!copy || !copy.buffer)
+      return;
+   releaseBuffer(copy.buffer);
+   copy.buffer = null;
+   copy.rect = null;
 }
 
 // A window's shadow is drawn outside of its actor, up to about this far
@@ -280,14 +334,7 @@ var CopyManager = class CopyManager {
          return;
       this._backgrounds.splice(idx, 1);
       delete background._blurCinnamonDesktopOnly;
-      const copy = background._blurCinnamonCopy;
-      if (copy) {
-         copy.rect = null;
-         copy.pipeline = null;
-         copy.offscreen = null;
-         copy.texture = null;
-         Utils.scheduleFramebufferGC();
-      }
+      releaseCopy(background);
       debugMsg( `Removed a background with a copy, currently have ${this._backgrounds.length}` );
    }
 
