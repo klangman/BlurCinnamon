@@ -6517,11 +6517,77 @@ class BlurDesklets extends BlurBase {
          if (viewport) viewport.show();
          desklet._blurCinnamonSignalManager = new SignalManager.SignalManager(null);
          Geometry.connectDeferredClip(desklet._blurCinnamonSignalManager, desklet.actor, () => this._setClip(desklet) );
+         desklet._blurCinnamonSignalManager.connect(desklet.actor, "parent-set", () => this._startFollowing(desklet) );
          //desklet._blurCinnamonSignalManager.connect(desklet, "destroy", () => this._deskletRemoved(desklet) );
          if (isDynamicBlurType(blurType)) {
             this._createDynamicEffect(background, global.desklet_container, true);
          }
+         if (desklet.actor.get_parent() === Main.uiGroup)
+            this._startFollowing(desklet);   // It's being dragged right now
       }
+   }
+
+   // While a desklet is dragged, Cinnamon has its actor at the top of Main.uiGroup, above the windows and the panels, and
+   // puts it back in the desklet container when it is dropped or the drag is cancelled (see dnd.js and
+   // DeskletManager.DeskletContainer). So whenever the actor gets another parent, take the background along.
+   //
+   // That is done on "before-update", right before the layout and the painting of a frame, rather than in "parent-set",
+   // which is emitted while the actor is still being added. It is also where the background follows the drag, as
+   // Geometry.connectDeferredClip() would be a frame late.
+   _startFollowing(desklet) {
+      if (!desklet._blurCinnamonFollowId)
+         desklet._blurCinnamonFollowId = global.stage.connect("before-update", () => this._followDesklet(desklet));
+   }
+
+   _stopFollowing(desklet) {
+      if (desklet._blurCinnamonFollowId) {
+         global.stage.disconnect(desklet._blurCinnamonFollowId);
+         delete desklet._blurCinnamonFollowId;
+      }
+   }
+
+   _followDesklet(desklet) {
+      const actor = desklet.actor;
+      const background = desklet._blurCinnamonBackground;
+      const parent = actor.get_parent();
+      if (!background || !parent)
+         return;
+      const viewport = background._blurCinnamonViewport;
+      const dragged = (parent === Main.uiGroup);
+
+      // A Dynamic blur shows the windows only while the desklet is above them. Clones of windows have to be gone before
+      // the background goes back in the desklet container, which the windows' own backgrounds can have a clone of:
+      // painting that would never end.
+      const desktopOnly = !dragged && !Main.deskletContainer.isModal;
+      const isDynamic = this._isDynamicEffectActive(background);
+      if (isDynamic && desktopOnly && !background._blurCinnamonDesktopOnly) {
+         background._blurCinnamonDesktopOnly = true;
+         this._refreshDynamicEffectNow(background);
+      }
+
+      if (background.get_parent() !== parent) {
+         for (const child of [background, viewport]) {
+            if (!child)
+               continue;
+            child.get_parent().remove_child(child);
+            if (dragged)
+               parent.insert_child_below(child, actor);
+            else
+               parent.insert_child_at_index(child, child === background ? 0 : 1);
+         }
+      }
+
+      // Not the actor's width and height: it can be waiting for its layout (see CopyManager._getRect()). A change of its
+      // size gets here through _setClip().
+      const [, , width, height] = (viewport && viewport._blurCinnamonVisibleRect) || background.get_clip();
+      this._applyBackgroundClip(background, viewport, actor.x, actor.y, width, height);
+
+      if (isDynamic && !desktopOnly && background._blurCinnamonDesktopOnly) {
+         background._blurCinnamonDesktopOnly = false;
+         this._refreshDynamicEffectNow(background);
+      }
+      if (!dragged)
+         this._stopFollowing(desklet);
    }
 
    // This is a monkey patched version of DeskletManager._createDesklets()
@@ -6675,6 +6741,7 @@ class BlurDesklets extends BlurBase {
    }
 
    _deskletDestroy(desklet) {
+      this._stopFollowing(desklet);
       if (desklet._blurCinnamonSignalManager) {
          desklet._blurCinnamonSignalManager.disconnectAllSignals();
          delete desklet._blurCinnamonSignalManager;
@@ -6688,7 +6755,8 @@ class BlurDesklets extends BlurBase {
          // actor - see _destroyBackgroundAndViewport - so a multi-pass blur effect (Dual Kawase)
          // gets to tear its own sub-effects down cleanly first, same as every other consumer's
          // destroy path.
-         this._destroyBackgroundAndViewport(desklet._blurCinnamonBackground, global.desklet_container);
+         // They are in Main.uiGroup instead of the desklet container while the desklet is dragged.
+         this._destroyBackgroundAndViewport(desklet._blurCinnamonBackground);
          delete desklet._blurCinnamonBackground;
       }
    }
