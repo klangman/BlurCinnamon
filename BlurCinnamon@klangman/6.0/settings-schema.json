@@ -16,7 +16,7 @@
       "additional-settings-page" : {
          "type" : "page",
          "title" : "Additional settings",
-         "sections" : ["effect-specific-settings"]
+         "sections" : ["dynamic-blur-settings", "effect-specific-settings"]
       },
       "component-setting-page" : {
          "type" : "page",
@@ -39,6 +39,12 @@
          "type" : "section",
          "title" : "Generic effect settings",
          "keys" : ["opacity", "blendColor", "blurType", "show-blur-info", "radius", "saturation", "grain"]
+      },
+
+      "dynamic-blur-settings" : {
+         "type" : "section",
+         "title" : "Dynamic blur",
+         "keys" : ["dynamic-blur-source"]
       },
 
       "effect-specific-settings" : {
@@ -1821,8 +1827,14 @@
     },
 
     "dynamic-blur-source": {
-       "type": "generic",
-       "default": "clone"
+        "type": "combobox",
+        "default": "clone",
+        "options": {
+            "Window clones": "clone",
+            "Screen copy (experimental)": "copy"
+        },
+        "description": "Source of the dynamic blur",
+        "tooltip": "How the dynamic blur types get what is behind a blurred element. This applies to every component that uses a dynamic blur type.\n\nWindow clones: redraws the windows behind it.\n\nScreen copy: copies what Cinnamon has already drawn there. This usually needs less GPU time when something behind a blurred element changes, such as a window that moves, a video or an animated wallpaper. It also shows things that aren't windows, but it uses more video memory. Under Wayland, a window that spans two monitors is only blurred properly on one of them. In Alt-Tab, Expo and Desktop Cube the blur of a window is not updated live. Cinnamon 6.6 under Wayland always uses window clones."
     }
 
 }
