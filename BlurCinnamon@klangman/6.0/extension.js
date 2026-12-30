@@ -5703,7 +5703,15 @@ class BlurApplications extends BlurBase {
             // culling the windows below it (see NoCullEffect) so the margin has real content. On X11 a
             // static blur only shows the wallpaper, which Muffin doesn't cull, so it doesn't need that. (On
             // Wayland the wallpaper can be a clone of a window too, which this doesn't handle.)
-            this._setCullsWindowsBelow(compositor, !(data.titlebarsOnly && data.viewport._blurCinnamonDynamic));
+            //
+            // A copy (see CopyManager.js) of what is below a window has old content in the parts that weren't painted. So
+            // the windows that are blurred that way don't cull either: otherwise moving one means a new copy and blur
+            // for all of the blurred windows below it. They are normally see-through, and then there is nothing to cull
+            // anyway. The exception is a window that covers the monitor: it rarely moves, and it can be opaque
+            // (e.g. a video) with a lot below it that needn't be painted.
+            const coversMonitor = data.metaWindow.is_fullscreen() || data.metaWindow.get_maximized() === Meta.MaximizeFlags.BOTH;
+            const showsBelow = data.titlebarsOnly || (!!data.background._blurCinnamonCopy && !coversMonitor);
+            this._setCullsWindowsBelow(compositor, !(showsBelow && data.viewport._blurCinnamonDynamic));
 
             // Size/position the viewport to the expanded rect, and offset its clone of the background
             // so the matching crop of the background/window-clone composite lands inside it. The

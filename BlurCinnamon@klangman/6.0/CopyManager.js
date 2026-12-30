@@ -392,12 +392,14 @@ var CopyManager = class CopyManager {
       let uncovers = false;   // Whether this can change which part of the backgrounds below the window is hidden by it
       if (windowActor && rect) {
          const old = windowActor._blurCinnamonCopyState;
-         // Muffin paints what is below a translucent window, and below one with an effect
-         const state = [...rect, windowActor.opacity, windowActor.meta_window ? windowActor.meta_window.opacity : 255,
-                        windowActor.has_effects()].join();
+         // Muffin does paint what is below a translucent window, and below one with an effect. A window that hides nothing,
+         // now or before, needs no new copies: they would only cost time. (One that is translucent by itself, like some
+         // terminals, can't be told from an opaque one here.)
+         const hides = windowActor.opacity === 255 && !windowActor.has_effects() &&
+                       (!windowActor.meta_window || windowActor.meta_window.opacity === 255);
          oldRect = old ? old.rect : null;
-         uncovers = !old || old.state !== state;
-         windowActor._blurCinnamonCopyState = { rect, state };
+         uncovers = old ? (hides !== old.hides || (hides && rect.some( (value, i) => value !== oldRect[i] ))) : hides;
+         windowActor._blurCinnamonCopyState = { rect, hides };
       }
       this._backgrounds.forEach( (background) => {
          if (this._redrawn.has(background) || !(uncovers || this._isBehind(origin, path, background)))
